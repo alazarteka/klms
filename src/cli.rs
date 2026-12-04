@@ -10,7 +10,7 @@ const TOP_HELP: &str = "Workflow:
   klms --json courses list                         # get course refs
   klms --json assignments list --course course:ID
   klms --json videos list --course course:ID       # then: videos download REF --out ./lecture.mp4
-  klms --json files list --course course:ID        # then: files download file:ID --out /abs/new/path.pdf
+  klms --json files list --course course:ID        # then: files download REF --out /abs/new/path.pdf
   klms --json library sync --course course:ID --notices --files   # required before library search/content
   klms --json library search TEXT                  # local only; an unsynced library returns nothing
 
@@ -42,7 +42,8 @@ Exit codes:
 
 Reference formats (pass the `ref` from output; do not scrape URLs):
   course:ID                  course (--course also takes an exact code/title or unambiguous fragment)
-  file:ID                    downloadable file       assign:ID  quiz:ID   assignment, quiz
+  file:ID                    Moodle resource         assign:ID  quiz:ID   assignment, quiz
+  activity:coursefile:ID     KLMS course file
   vod:ID lti:ID panopto:ID panoptocourseembed:ID   video recording or collection
   panopto-recording:KIND:CM:UUID   recording with its launch activity (KIND lti/panopto/panoptocourseembed)
   activity:KIND:ID           other module, KIND = Moodle module name
@@ -772,10 +773,10 @@ pub enum FilesCommand {
     },
     /// Download a file ref or same-origin KLMS URL without overwriting.
     #[command(
-        after_help = "Examples:\n  klms files download file:1205160 --out ./notes.pdf\n  klms files download 'https://klms.kaist.ac.kr/pluginfile.php/...' --out ./notes.pdf\n\n--out is the exact new file path (you choose the name; klms does not derive one). A leading ~ is not expanded (the shell does that unquoted), the parent directory must already exist (`mkdir -p DIR` first), and an existing path is CONFIG_ERROR (exit 40)."
+        after_help = "Examples:\n  klms files download file:1205160 --out ./notes.pdf\n  klms files download activity:coursefile:1205161 --out ./handout.pdf\n  klms files download 'https://klms.kaist.ac.kr/pluginfile.php/...' --out ./notes.pdf\n\n--out is the exact new file path (you choose the name; klms does not derive one). A leading ~ is not expanded (the shell does that unquoted), the parent directory must already exist (`mkdir -p DIR` first), and an existing path is CONFIG_ERROR (exit 40)."
     )]
     Download {
-        /// file:ID from `files list`, or a same-origin pluginfile.php URL; third-party links are rejected.
+        /// file:ID or activity:coursefile:ID from `files list`, or a same-origin pluginfile.php URL.
         #[arg(value_name = "FILE_REF_OR_URL")]
         source: String,
         /// New file path to create (absolute recommended); the parent must exist. An existing path is CONFIG_ERROR (exit 40); never overwrites.

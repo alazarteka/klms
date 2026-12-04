@@ -97,8 +97,10 @@ Canonical refs: `course:ID`, `assign:ID`, `quiz:ID`, `board:ID`,
 zeros resolve to the same identity. Bare numeric video IDs are rejected.
 Same-origin KLMS URLs are a repair path only. Pass refs back as printed; do
 not scrape URLs. Typed detail URLs accept only their identity parameters and are
-rebuilt from the reference. `files download` accepts pluginfile locators and
-resource or coursefile references. Folder ZIP downloads are unsupported.
+rebuilt from the reference. `files download` accepts pluginfile locators,
+`file:ID` for a Moodle resource, and `activity:coursefile:ID` for a KLMS course
+file. For a course file previously listed as `file:ID`, use the ref from a fresh
+listing or write `activity:coursefile:ID`. Folder ZIP downloads are unsupported.
 `request get` allows dashboard, course, calendar, known module view/index and
 board-article endpoints, the user grade report, attendance index, native video
 viewer, and pluginfile locators (path or `?file=...` form) only;
@@ -146,10 +148,12 @@ by module ID on the course page.
 
 Storage: `$XDG_DATA_HOME/klms/library.db` plus `objects/sha256/` beside it
 (default `~/.local/share/klms`), directories 0700 and the database 0600; schema
-`user_version = 2`. Migration from version 1 preserves data. Older binaries
-refuse version 2 libraries with `MIGRATION_REQUIRED`; any binary refuses a schema
-newer than it supports. Back both up together, and keep a corrupt library intact
-before recovering it.
+`user_version = 3`. Upgrades preserve observations, curation and stored files.
+Existing course files are rekeyed to `activity:coursefile:ID`. Local library
+commands still accept their old `file:ID` unless it belongs to a Moodle resource.
+History displays canonical coursefile refs and retains the original observation
+digests. Older binaries refuse newer schemas with `MIGRATION_REQUIRED`. Back up
+the database and objects together, and keep a corrupt library intact before recovering it.
 
 ## Safety
 

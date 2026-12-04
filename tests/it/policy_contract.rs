@@ -97,35 +97,66 @@ fn redirects_refuse_actions_and_unrelated_endpoints_without_a_second_request() {
 }
 
 #[test]
-fn file_locators_allow_resource_redirects_to_pluginfile() {
-    let server = Server::new(|request| {
-        if request.target.starts_with("/mod/") {
-            Response::html("")
-                .status("302 Found")
-                .header("Location", "/pluginfile.php/1/notes.html?forcedownload=1")
-        } else {
-            Response::bytes("text/html", "<html>Attachment</html>")
+fn listed_file_refs_and_urls_download_from_the_correct_module() {
+    let server = Server::new(|request| match request.target.as_str() {
+        "/my/" => Response::html(fixture::DASHBOARD),
+        "/course/view.php?id=42" => Response::html(fixture::course(&[
+            ("resource", 7, "Notes"),
+            ("coursefile", 8, "Handout"),
+        ])),
+        "/mod/resource/view.php?id=7" => Response::html("")
+            .status("302 Found")
+            .header("Location", "/pluginfile.php/1/notes.html?forcedownload=1"),
+        "/mod/coursefile/view.php?id=8" => Response::html("")
+            .status("302 Found")
+            .header("Location", "/pluginfile.php/2/handout.html?forcedownload=1"),
+        "/pluginfile.php/1/notes.html?forcedownload=1" => {
+            Response::bytes("text/html", "<html>Notes</html>")
         }
+        "/pluginfile.php/2/handout.html?forcedownload=1" | "/pluginfile.php/2/handout.html" => {
+            Response::bytes("text/html", "<html>Handout</html>")
+        }
+        _ => Response::html("").status("404 Not Found"),
     });
     let env = Env::at(&server);
-    for (i, locator) in [
-        "file:7",
-        "activity:coursefile:7",
-        "/mod/coursefile/view.php?id=7",
-        "/pluginfile.php/1/notes.html",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let path = env.path(&format!("attachment-{i}"));
+    let download = |locator: &str, name: &str, expected: &str| {
+        let path = env.path(name);
         env.ok(&format!(
             "files download '{locator}' --out {}",
             path.display()
         ));
-        assert_eq!(
-            std::fs::read_to_string(path).unwrap(),
-            "<html>Attachment</html>"
-        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+    };
+    for command in ["files", "activities"] {
+        let rows = env.data(&format!("{command} list --course 42"));
+        for (kind, reference, bytes) in [
+            ("resource", "file:7", "<html>Notes</html>"),
+            (
+                "coursefile",
+                "activity:coursefile:8",
+                "<html>Handout</html>",
+            ),
+        ] {
+            let row = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["kind"] == kind)
+                .unwrap();
+            let printed = row["ref"].as_str().unwrap();
+            download(printed, &format!("{command}-{kind}"), bytes);
+            assert_eq!(printed, reference);
+        }
+    }
+    for (i, locator) in [
+        "/mod/coursefile/view.php?id=8".into(),
+        format!("{}/mod/coursefile/view.php?id=8", server.url()),
+        "/pluginfile.php/2/handout.html".into(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        download(locator, &format!("locator-{i}"), "<html>Handout</html>");
     }
 }
 
@@ -237,6 +268,11 @@ fn identity_changing_redirects_are_refused_before_second_request_or_publication(
             "files download file:7",
             "/mod/resource/view.php?id=7",
             "/mod/coursefile/view.php?id=7",
+        ),
+        (
+            "files download activity:coursefile:7",
+            "/mod/coursefile/view.php?id=7",
+            "/mod/resource/view.php?id=7",
         ),
     ] {
         let server = Server::new(move |request| {
