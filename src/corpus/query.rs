@@ -171,7 +171,7 @@ impl Corpus {
         limit: usize,
     ) -> Result<Vec<ActivityEntry>, AppError> {
         let subject = subject
-            .map(|s| s.parse::<LibraryRef>().map(|r| r.to_string()))
+            .map(|s| LibraryRef::resolve(s, &self.connection).map(|r| r.to_string()))
             .transpose()?;
         let sql = format!(
             "SELECT 'assertion:'||a.id,a.subject_ref,a.field,a.value,a.actor,
@@ -203,7 +203,7 @@ impl Corpus {
 
     pub(crate) fn show(&self, value: &str) -> Result<Value, AppError> {
         let c = &self.connection;
-        match value.parse::<LibraryRef>()? {
+        match LibraryRef::resolve(value, c)? {
             LibraryRef::Course(_) => detail(
                 c,
                 &format!(
@@ -218,7 +218,8 @@ impl Corpus {
                 value,
                 value,
             ),
-            LibraryRef::Resource(_) => {
+            LibraryRef::Resource(reference) => {
+                let value = reference.as_str();
                 let mut shown = detail(
                     c,
                     &format!(
@@ -303,7 +304,7 @@ impl Corpus {
         limit: usize,
     ) -> Result<Vec<HistoryEntry>, AppError> {
         let c = &self.connection;
-        let reference = reference.parse::<LibraryRef>()?.to_string();
+        let reference = LibraryRef::resolve(reference, c)?.to_string();
         let keys = rows(
             c,
             "SELECT id,observed_at,kind FROM subject_history
@@ -336,10 +337,16 @@ impl Corpus {
                     _ => return Err(AppError::corpus_corrupt("unknown history entry kind")),
                 };
                 let (digest, source): (String, String) = c.query_row(sql, [id], |r| r.try_into())?;
+                let mut source = stored_json(&source, &format!("{kind}:{id} source"))?;
+                if kind == "resource_source"
+                    && let Some(old) = super::legacy_coursefile::former_ref(&reference)
+                {
+                    super::legacy_coursefile::replace_source_refs(&mut source, &old, &reference);
+                }
                 Ok(HistoryEntry {
                     id,
                     observed_at,
-                    source: stored_json(&source, &format!("{kind}:{id} source"))?,
+                    source,
                     kind,
                     digest,
                 })

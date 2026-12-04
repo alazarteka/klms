@@ -39,10 +39,9 @@ fn query_only(url: &Url, keys: &[&str]) -> bool {
 
 /// A pasted detail URL is an identity, never an arbitrary request target.
 pub(crate) fn detail_ref(url: &Url) -> Option<ResourceRef> {
-    let id = query_value(url, "id").filter(|id| valid_id(id))?;
     if url.path() == "/mod/courseboard/article.php" && query_only(url, &["id", "bwid"]) {
         return Some(ResourceRef::BoardPost {
-            board: id,
+            board: query_value(url, "id").filter(|id| valid_id(id))?,
             post: query_value(url, "bwid").filter(|id| valid_id(id))?,
         });
     }
@@ -55,12 +54,6 @@ pub(crate) fn detail_ref(url: &Url) -> Option<ResourceRef> {
         .strip_suffix("/view.php")?;
     if !MODULES.contains(&kind) {
         return None;
-    }
-    if kind == "coursefile" {
-        return Some(ResourceRef::Activity {
-            kind: kind.into(),
-            id,
-        });
     }
     ResourceRef::from_url(url)
 }

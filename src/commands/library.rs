@@ -83,7 +83,7 @@ pub(super) fn local(command: &LibraryCommand) -> Result<CommandResult, AppError>
             output::result("library.content", &model, human)
         }
         LibraryCommand::Export { reference, out } => {
-            let bytes = corpus.export(reference, out)?;
+            let (reference, bytes) = corpus.export(reference, out)?;
             let model = serde_json::json!({"ref":reference,"path":out,"byte_length":bytes});
             output::result(
                 "library.export",

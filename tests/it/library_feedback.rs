@@ -260,7 +260,7 @@ fn status_distinguishes_never_synced_scoped_and_global_coverage() {
     for created in [true, false] {
         let initial = env.ok("library status");
         assert_eq!(initial["schema_version"], "5");
-        assert_eq!(initial["data"]["schema_version"], 2);
+        assert_eq!(initial["data"]["schema_version"], 3);
         assert_eq!(initial["data"]["created"], created);
         assert!(initial["data"]["last_sync"].is_null());
         assert!(initial["data"]["fresh_through"].is_null());
@@ -1159,6 +1159,130 @@ fn summary_goes_stale_after_source_change() {
     assert_eq!(
         env.data("library show file:7")["effective"]["summary_stale"],
         true
+    );
+}
+
+#[test]
+fn coursefile_upgrade_keeps_library_history_curation_and_bytes() {
+    use sha2::{Digest, Sha256};
+
+    let server = lib_server(|r, _| match r.target.as_str() {
+        "/course/view.php?id=42" => html(course(&[
+            ("resource", 7, "Lecture"),
+            ("coursefile", 8, "Handout"),
+        ])),
+        "/mod/coursefile/view.php?id=8" => html(
+            "<body id='page-mod-coursefile-view' class='path-mod-coursefile cmid-8'><main>\
+             <h1>Handout</h1><a href='/pluginfile.php/2/handout.txt'>handout.txt</a></main>",
+        ),
+        _ => None,
+    });
+    let env = Env::at(&server);
+    assert_eq!(env.sync("--download changed")["data"]["status"], "complete");
+
+    let db = env.db();
+    let (id, source): (i64, String) = db
+        .query_row(
+            "SELECT o.id,o.source_json FROM resource_observations o
+             JOIN resources r ON r.id=o.resource_id WHERE r.kind='coursefile'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    // Model the version-2 spelling, including the immutable source digest.
+    let mut legacy: Value = serde_json::from_str(&source).unwrap();
+    legacy["activity"]["ref"] = json!("file:8");
+    legacy["detail"]["ref"] = json!("file:8");
+    let legacy = legacy.to_string();
+    let digest: String = Sha256::digest(legacy.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    db.execute(
+        "UPDATE resource_observations SET source_json=?1,digest=?2 WHERE id=?3",
+        rusqlite::params![legacy, digest, id],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE remote_changes SET subject_ref='file:8',after_ref=?1
+         WHERE kind='resource_appeared' AND subject_ref IN ('activity:coursefile:8','file:8')",
+        [&digest],
+    )
+    .unwrap();
+    db.execute_batch(
+        "UPDATE resources SET ref='file:8' WHERE kind='coursefile';
+         UPDATE search_documents SET subject_ref='file:8' WHERE kind='coursefile';
+         INSERT INTO relations(left_ref,right_ref,kind,actor,created_at) VALUES
+           ('file:8','course:42','related_to','human',1),
+           ('file:7','file:8','related_to','human',1);
+         DROP TABLE IF EXISTS coursefile_aliases;
+         PRAGMA user_version=2;",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO assertions(subject_ref,field,value,actor,based_on,created_at,revision)
+         VALUES('file:8','summary','My handout summary','human',?1,1,1)",
+        [&digest],
+    )
+    .unwrap();
+    drop(db);
+
+    let reference = "activity:coursefile:8";
+    let hits = env.data("library search handout");
+    assert!(
+        hits.as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| { hit["kind"] == "coursefile" && hit["ref"] == reference }),
+        "{hits}"
+    );
+    let shown = env.data(&format!("library show {reference}"));
+    assert_eq!(shown["effective"]["summary"], "My handout summary");
+    assert_eq!(shown["effective"]["summary_stale"], false);
+    assert_eq!(env.data("library show file:8"), shown);
+    assert_eq!(env.data("library show file:7")["kind"], "resource");
+    assert_eq!(env.data("library content file:8")["text"], BYTES);
+    let out = env.path("handout.txt");
+    let exported = env.data(&format!("library export file:8 --out {}", out.display()));
+    assert_eq!(exported["ref"], reference);
+    assert_eq!(std::fs::read_to_string(out).unwrap(), BYTES);
+    let rep = rep(&shown, "/handout.txt");
+    assert_eq!(
+        env.data(&format!("library show {rep}"))["resource_ref"],
+        reference
+    );
+    let history = env.data("library history file:8");
+    assert_eq!(history[0]["digest"], digest);
+    assert_eq!(history[0]["source"]["activity"]["ref"], reference);
+    assert_eq!(history[0]["source"]["detail"]["ref"], reference);
+    let changes = env.data("library changes");
+    assert!(changes.as_array().unwrap().iter().any(|change| {
+        change["subject_ref"] == reference
+            && change["kind"] == "resource_appeared"
+            && change["after_ref"] == digest
+    }));
+    let activity = env.data("library activity --subject file:8");
+    let activity = activity.as_array().unwrap();
+    assert_eq!(activity.len(), 3);
+    assert!(
+        activity
+            .iter()
+            .any(|entry| { entry["subject_ref"] == reference && entry["value"] == "course:42" })
+    );
+    assert!(
+        activity
+            .iter()
+            .any(|entry| { entry["subject_ref"] == "file:7" && entry["value"] == reference })
+    );
+    assert_eq!(env.sync("--download changed")["data"]["changes"], 0);
+    assert_eq!(env.data(&format!("library history {reference}")), history);
+    let edit = env.data(
+        "library edit file:8 --field summary --value 'Updated' --actor human --expected-revision 1",
+    );
+    assert_eq!(edit["subject_ref"], reference);
+    assert_eq!(
+        env.data(&format!("library show {reference}"))["effective"]["summary"],
+        "Updated"
     );
 }
 

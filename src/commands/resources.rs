@@ -123,13 +123,7 @@ impl Ctx<'_> {
                         })
                     })
                 }
-                FilesCommand::Download { source, out } => {
-                    let source = match source.starts_with("file:") {
-                        true => ResourceRef::parse(source)?.path(),
-                        false => source.clone(),
-                    };
-                    download(client, &source, out)
-                }
+                FilesCommand::Download { source, out } => download(client, source, out),
             },
             Command::Grades(args) | Command::Attendance(args) => {
                 let CourseShowCommand::Show { course } = &args.command;

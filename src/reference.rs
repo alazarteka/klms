@@ -82,7 +82,7 @@ impl ResourceRef {
             "assign" => Some(Self::Assignment(id)),
             "quiz" => Some(Self::Quiz(id)),
             "courseboard" => Some(Self::Board(id)),
-            "resource" | "coursefile" => Some(Self::File(id)),
+            "resource" => Some(Self::File(id)),
             k if VIDEO_KINDS.contains(&k) => Some(Self::Video { kind, id }),
             k if valid_kind(k) => Some(Self::Activity { kind, id }),
             _ => None,
@@ -124,14 +124,8 @@ impl ResourceRef {
     }
 
     pub fn matches_module(&self, kinds: &[&str]) -> bool {
-        match self {
-            Self::File(_) => kinds
-                .iter()
-                .any(|kind| matches!(*kind, "resource" | "coursefile")),
-            _ => self
-                .activity_kind()
-                .is_some_and(|kind| kinds.contains(&kind)),
-        }
+        self.activity_kind()
+            .is_some_and(|kind| kinds.contains(&kind))
     }
 }
 

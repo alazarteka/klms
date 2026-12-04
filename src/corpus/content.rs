@@ -10,9 +10,9 @@ use std::path::Path;
 type ContentRow = (String, i64, Option<String>, String);
 
 impl Corpus {
-    pub(crate) fn content(&self, reference: &str) -> Result<ContentRecord, AppError> {
+    fn content(&self, reference: &LibraryRef) -> Result<ContentRecord, AppError> {
         let c = &self.connection;
-        let found = match reference.parse::<LibraryRef>()? {
+        let found = match reference {
             LibraryRef::Sha256(hash) => {
                 let sql = format!(
                     "SELECT b.sha256,b.byte_length,b.mime,COALESCE(o.filename,b.sha256) FROM blobs b
@@ -23,7 +23,7 @@ impl Corpus {
                 );
                 row(c, &sql, [hash], |r| r.try_into())?
             }
-            LibraryRef::Representation(id) => latest_content(c, id)?,
+            LibraryRef::Representation(id) => latest_content(c, *id)?,
             LibraryRef::Resource(resource) => {
                 let ids = rows(
                     c,
@@ -31,7 +31,7 @@ impl Corpus {
                       WHERE r.ref=?1 AND EXISTS(SELECT 1 FROM content_observations c
                                                  WHERE c.representation_id=p.id)
                       ORDER BY p.id",
-                    [&resource],
+                    [resource],
                     |r| r.get::<_, i64>(0),
                 )?;
                 if ids.len() > 1 {
@@ -71,10 +71,20 @@ impl Corpus {
         })
     }
 
-    pub(crate) fn export(&self, reference: &str, destination: &Path) -> Result<u64, AppError> {
-        let content = self.content(reference)?;
+    pub(crate) fn export(
+        &self,
+        input: &str,
+        destination: &Path,
+    ) -> Result<(String, u64), AppError> {
+        let reference = LibraryRef::resolve(input, &self.connection)?;
+        let content = self.content(&reference)?;
         let hash = content.reference.trim_start_matches("sha256:");
-        object_store::export(&self.objects, hash, destination)
+        let bytes = object_store::export(&self.objects, hash, destination)?;
+        let output = match reference {
+            LibraryRef::Resource(reference) => reference,
+            _ => input.to_owned(),
+        };
+        Ok((output, bytes))
     }
 
     pub(crate) fn preview(
@@ -82,7 +92,8 @@ impl Corpus {
         reference: &str,
         max: usize,
     ) -> Result<super::ContentPreview, AppError> {
-        let record = self.content(reference)?;
+        let reference = LibraryRef::resolve(reference, &self.connection)?;
+        let record = self.content(&reference)?;
         let file = std::fs::File::open(&record.path).map_err(|e| {
             AppError::content_unavailable(format!("cannot read stored content: {e}"))
         })?;
@@ -110,10 +121,11 @@ impl Corpus {
 }
 
 /// Explain why `reference` has no downloaded bytes, with actionable hints.
-fn missing_content(c: &Connection, reference: &str) -> Result<AppError, AppError> {
+fn missing_content(c: &Connection, reference: &LibraryRef) -> Result<AppError, AppError> {
     let none = || AppError::content_unavailable("no stored content for reference");
-    let (resource, representation) = match reference.parse::<LibraryRef>()? {
-        LibraryRef::Resource(resource) => (resource, None),
+    let canonical = reference.to_string();
+    let (resource, representation) = match reference {
+        LibraryRef::Resource(resource) => (resource.clone(), None),
         LibraryRef::Representation(id) => {
             let found: Option<(String, String, String)> = row(
                 c,
@@ -153,7 +165,7 @@ fn missing_content(c: &Connection, reference: &str) -> Result<AppError, AppError
         .is_some_and(|(kind, _)| kind == "link")
     {
         let mut hint = format!(
-            "Inspect its recorded URL with `klms library show {reference}` (JSON: data.source.url). Content and export do not follow links."
+            "Inspect its recorded URL with `klms library show {canonical}` (JSON: data.source.url). Content and export do not follow links."
         );
         if has_notice_text {
             hint.push_str(&format!(
@@ -241,7 +253,7 @@ fn missing_content(c: &Connection, reference: &str) -> Result<AppError, AppError
         return Ok(unavailable(
             "metadata-only: file bytes have not been downloaded",
             format!(
-                "To attempt downloading available files, run `klms library sync --course {course}{notice_flag} --download changed`, then retry. Inspect metadata with `klms library show {reference}`."
+                "To attempt downloading available files, run `klms library sync --course {course}{notice_flag} --download changed`, then retry. Inspect metadata with `klms library show {canonical}`."
             ),
         ));
     }

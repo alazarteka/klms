@@ -216,7 +216,20 @@ impl Run<'_> {
         };
         let digest = digest_json(&resource.source)?;
         let previous = existing.as_ref().and_then(|e| e.digest.as_deref());
-        if (resource.observe || previous.is_none()) && previous != Some(digest.as_str()) {
+        let changed = if previous == Some(digest.as_str()) {
+            false
+        } else if let (Some(previous), Some(old)) = (
+            previous,
+            super::legacy_coursefile::former_ref(&resource.reference),
+        ) {
+            // Old observations keep their digest so curation stays based on the same source.
+            let mut source = resource.source.clone();
+            super::legacy_coursefile::replace_source_refs(&mut source, &resource.reference, &old);
+            digest_json(&source)? != previous
+        } else {
+            true
+        };
+        if (resource.observe || previous.is_none()) && changed {
             self.c.execute(
                 "INSERT INTO resource_observations(
                resource_id,sync_run_id,observed_at,digest,complete,title,url,

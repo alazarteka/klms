@@ -1,5 +1,6 @@
 mod content;
 mod curate;
+mod legacy_coursefile;
 mod object_store;
 mod observe;
 mod query;
@@ -76,6 +77,18 @@ impl fmt::Display for LibraryRef {
             Self::Assertion(id) => write!(f, "assertion:{id}"),
             Self::Relation(id) => write!(f, "relation:{id}"),
             Self::Sync(id) => write!(f, "sync:{id}"),
+        }
+    }
+}
+
+impl LibraryRef {
+    fn resolve(value: &str, c: &Connection) -> Result<Self, AppError> {
+        match value.parse()? {
+            Self::Resource(reference) if reference.starts_with("file:") => {
+                let resolved = legacy_coursefile::resolve(c, &reference)?;
+                Ok(Self::Resource(resolved.unwrap_or(reference)))
+            }
+            other => Ok(other),
         }
     }
 }
@@ -157,6 +170,9 @@ impl Corpus {
         }
         if version == 0 {
             transaction.execute_batch(schema::SCHEMA).map_err(sql)?;
+        }
+        if version < 3 {
+            legacy_coursefile::migrate(&transaction).map_err(sql)?;
         }
         if version < schema::VERSION {
             (transaction.pragma_update(None, "user_version", schema::VERSION)).map_err(sql)?;
@@ -293,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn version_one_libraries_upgrade_in_place_and_version_two_opens() {
+    fn version_one_libraries_upgrade_in_place_and_reopen() {
         let temp = tempfile::tempdir().unwrap();
         // A schema-1 library as earlier releases wrote it, with the since-dropped columns.
         let connection = Connection::open(library_db(&temp)).unwrap();
@@ -316,9 +332,9 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 1);
         drop(corpus);
-        assert_eq!(user_version(temp.path()), 2);
+        assert_eq!(user_version(temp.path()), schema::VERSION);
         Corpus::open_at(temp.path(), Duration::ZERO).unwrap();
-        assert_eq!(user_version(temp.path()), 2);
+        assert_eq!(user_version(temp.path()), schema::VERSION);
     }
 
     #[test]

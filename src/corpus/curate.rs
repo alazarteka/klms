@@ -1,4 +1,4 @@
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::{
     Corpus, EditResult, LibraryRef, RelationResult, RetractionResult,
@@ -15,8 +15,8 @@ fn require_actor(actor: &str) -> Result<(), AppError> {
 
 /// Parse a curation subject. Content-addressed blobs are immutable bytes, not
 /// subjects with effective curation/search projections, so they are not editable.
-fn editable_subject(value: &str) -> Result<LibraryRef, AppError> {
-    let reference = value.parse::<LibraryRef>()?;
+fn editable_subject(value: &str, c: &Connection) -> Result<LibraryRef, AppError> {
+    let reference = LibraryRef::resolve(value, c)?;
     match reference {
         LibraryRef::Course(_) | LibraryRef::Resource(_) | LibraryRef::Representation(_) => {
             Ok(reference)
@@ -44,11 +44,11 @@ impl Corpus {
                 "curation value and actor must not be empty",
             ));
         }
-        let reference = editable_subject(subject)?;
-        let subject = reference.to_string();
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reference = editable_subject(subject, &transaction)?;
+        let subject = reference.to_string();
         let digest = current_digest(&transaction, &reference)?
             .ok_or_else(|| AppError::not_found("library subject not found"))?;
         let mut current = effective_fields(&transaction, &subject)?;
@@ -131,12 +131,13 @@ impl Corpus {
         ) {
             return Err(AppError::usage("invalid relation kind"));
         }
-        let (left_ref, right_ref) = (editable_subject(left)?, editable_subject(right)?);
         require_actor(actor)?;
-        let (left, right) = (left_ref.to_string(), right_ref.to_string());
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let left_ref = editable_subject(left, &transaction)?;
+        let right_ref = editable_subject(right, &transaction)?;
+        let (left, right) = (left_ref.to_string(), right_ref.to_string());
         if current_digest(&transaction, &left_ref)?.is_none()
             || current_digest(&transaction, &right_ref)?.is_none()
         {
