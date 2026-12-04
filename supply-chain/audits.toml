@@ -76,6 +76,11 @@ who = "Codex agent (task 01a05f8d-b5ae-70d0-bdf9-6598dca0ff11)"
 criteria = "safe-to-run"
 version = "0.3.0"
 
+[[audits.fallible-streaming-iterator]]
+who = "Codex agent (task 01a05f8d-b5ae-70d0-bdf9-6598dca0ff11)"
+criteria = "safe-to-run"
+version = "0.1.9"
+
 [[audits.form_urlencoded]]
 criteria = "safe-to-run"
 delta = "1.2.2 -> 1.2.3"
@@ -87,11 +92,6 @@ The minimum percent-encoding version rises to 2.3.2, already locked in klms;
 features are unchanged. No build script or new filesystem, network, process,
 or environment access.
 """
-
-[[audits.fallible-streaming-iterator]]
-who = "Codex agent (task 01a05f8d-b5ae-70d0-bdf9-6598dca0ff11)"
-criteria = "safe-to-run"
-version = "0.1.9"
 
 [[audits.generic-array]]
 who = "@alazarteka (review recorded by Codex)"
