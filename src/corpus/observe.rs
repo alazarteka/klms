@@ -1,3 +1,4 @@
+use super::legacy_coursefile::{COURSEFILE_PREFIX, SourceRefs};
 use super::query::{refresh_subject, row, rows};
 use crate::{
     error::AppError,
@@ -218,13 +219,12 @@ impl Run<'_> {
         let previous = existing.as_ref().and_then(|e| e.digest.as_deref());
         let changed = if previous == Some(digest.as_str()) {
             false
-        } else if let (Some(previous), Some(old)) = (
-            previous,
-            super::legacy_coursefile::former_ref(&resource.reference),
-        ) {
+        } else if let Some(previous) = previous
+            && resource.reference.starts_with(COURSEFILE_PREFIX)
+        {
             // Old observations keep their digest so curation stays based on the same source.
             let mut source = resource.source.clone();
-            super::legacy_coursefile::replace_source_refs(&mut source, &resource.reference, &old);
+            SourceRefs::Legacy.rewrite(&mut source);
             digest_json(&source)? != previous
         } else {
             true

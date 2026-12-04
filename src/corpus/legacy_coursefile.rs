@@ -1,6 +1,8 @@
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
+pub(super) const COURSEFILE_PREFIX: &str = "activity:coursefile:";
+
 pub(super) fn migrate(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch(
         "CREATE TABLE coursefile_aliases(
@@ -37,20 +39,25 @@ pub(super) fn resolve(c: &Connection, reference: &str) -> rusqlite::Result<Optio
     .optional()
 }
 
-pub(super) fn former_ref(reference: &str) -> Option<String> {
-    reference
-        .strip_prefix("activity:coursefile:")
-        .map(|id| format!("file:{id}"))
+pub(super) enum SourceRefs {
+    Canonical,
+    Legacy,
 }
 
-pub(super) fn replace_source_refs(source: &mut Value, from: &str, to: &str) {
-    for field in ["activity", "detail"] {
-        if let Some(reference) = source
-            .get_mut(field)
-            .and_then(|value| value.get_mut("ref"))
-            .filter(|value| value.as_str() == Some(from))
-        {
-            *reference = to.into();
+impl SourceRefs {
+    pub(super) fn rewrite(self, source: &mut Value) {
+        let (from, to) = match self {
+            Self::Canonical => ("file:", COURSEFILE_PREFIX),
+            Self::Legacy => (COURSEFILE_PREFIX, "file:"),
+        };
+        for field in ["activity", "detail"] {
+            if let Some(reference) = source.get_mut(field).and_then(|value| value.get_mut("ref"))
+                && let Some(id) = reference
+                    .as_str()
+                    .and_then(|value| value.strip_prefix(from))
+            {
+                *reference = format!("{to}{id}").into();
+            }
         }
     }
 }

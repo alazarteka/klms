@@ -1167,11 +1167,11 @@ fn coursefile_upgrade_keeps_library_history_curation_and_bytes() {
     use sha2::{Digest, Sha256};
 
     let server = lib_server(|r, _| match r.target.as_str() {
-        "/course/view.php?id=42" => html(course(&[
-            ("resource", 7, "Lecture"),
-            ("coursefile", 8, "Handout"),
-        ])),
-        "/mod/coursefile/view.php?id=8" => html(
+        "/course/view.php?id=42" => html(
+            course(&[("resource", 7, "Lecture"), ("coursefile", 8, "Handout")])
+                .replace("coursefile/view.php?id=8", "coursefile/view.php?id=0008"),
+        ),
+        "/mod/coursefile/view.php?id=0008" => html(
             "<body id='page-mod-coursefile-view' class='path-mod-coursefile cmid-8'><main>\
              <h1>Handout</h1><a href='/pluginfile.php/2/handout.txt'>handout.txt</a></main>",
         ),
@@ -1192,7 +1192,7 @@ fn coursefile_upgrade_keeps_library_history_curation_and_bytes() {
     // Model the version-2 spelling, including the immutable source digest.
     let mut legacy: Value = serde_json::from_str(&source).unwrap();
     legacy["activity"]["ref"] = json!("file:8");
-    legacy["detail"]["ref"] = json!("file:8");
+    legacy["detail"]["ref"] = json!("file:0008");
     let legacy = legacy.to_string();
     let digest: String = Sha256::digest(legacy.as_bytes())
         .iter()
@@ -1254,7 +1254,10 @@ fn coursefile_upgrade_keeps_library_history_curation_and_bytes() {
     let history = env.data("library history file:8");
     assert_eq!(history[0]["digest"], digest);
     assert_eq!(history[0]["source"]["activity"]["ref"], reference);
-    assert_eq!(history[0]["source"]["detail"]["ref"], reference);
+    assert_eq!(
+        history[0]["source"]["detail"]["ref"],
+        "activity:coursefile:0008"
+    );
     let changes = env.data("library changes");
     assert!(changes.as_array().unwrap().iter().any(|change| {
         change["subject_ref"] == reference

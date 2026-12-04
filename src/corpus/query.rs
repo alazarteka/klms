@@ -1,6 +1,8 @@
 use super::{
     ActivityEntry, ChangeEntry, Corpus, HistoryEntry, LastSync, LibraryRef, LibraryStatus,
-    SearchHit, schema,
+    SearchHit,
+    legacy_coursefile::{COURSEFILE_PREFIX, SourceRefs},
+    schema,
 };
 use crate::error::AppError;
 use rusqlite::{Connection, OptionalExtension, Params, Row, params, types::Value as Sql};
@@ -338,10 +340,8 @@ impl Corpus {
                 };
                 let (digest, source): (String, String) = c.query_row(sql, [id], |r| r.try_into())?;
                 let mut source = stored_json(&source, &format!("{kind}:{id} source"))?;
-                if kind == "resource_source"
-                    && let Some(old) = super::legacy_coursefile::former_ref(&reference)
-                {
-                    super::legacy_coursefile::replace_source_refs(&mut source, &old, &reference);
+                if kind == "resource_source" && reference.starts_with(COURSEFILE_PREFIX) {
+                    SourceRefs::Canonical.rewrite(&mut source);
                 }
                 Ok(HistoryEntry {
                     id,
