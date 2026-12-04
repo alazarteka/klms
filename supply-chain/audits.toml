@@ -81,6 +81,18 @@ who = "Codex agent (task 01a05f8d-b5ae-70d0-bdf9-6598dca0ff11)"
 criteria = "safe-to-run"
 version = "0.1.9"
 
+[[audits.form_urlencoded]]
+criteria = "safe-to-run"
+delta = "1.2.2 -> 1.2.3"
+notes = """
+Compared the published crates at their registry checksums and matched the new
+source and original manifest to the upstream release tag. The only code change
+clamps an out-of-range Serializer::for_suffix offset instead of panicking.
+The minimum percent-encoding version rises to 2.3.2, already locked in klms;
+features are unchanged. No build script or new filesystem, network, process,
+or environment access.
+"""
+
 [[audits.generic-array]]
 who = "@alazarteka (review recorded by Codex)"
 criteria = "safe-to-run"
@@ -171,6 +183,20 @@ who = "Claude Code (review recorded for @alazarteka)"
 criteria = "safe-to-run"
 version = "0.6.4"
 notes = "Reviewed with only the `client` feature, as ureq enables it. No build.rs (build = false), no proc macros or include!/env!, and #![forbid(unsafe_code)]. No std::net/fs/process/env/thread/time use anywhere in src: the only I/O is io::Write into caller-supplied buffers, consistent with a sans-IO HTTP/1.1 state machine, and there is no global mutable state. Logging is via the log facade; trace! hex-dumps raw request/response bytes (util.rs:73), which only appears if an application enables trace logging (klms installs no logger)."
+
+[[audits.url]]
+criteria = "safe-to-run"
+delta = "2.5.8 -> 2.5.9"
+notes = """
+Compared the published crates at their registry checksums, matched the
+packaged source and original manifests to the upstream tags, and read the
+full library source diff. Changes cover blob origin handling
+(RUSTSEC-2026-0592), path percent-encoding, file URL drive-letter handling,
+port parsing, and dot-segment normalization. Other changes are documentation,
+tests and fixtures, and the crate's own lockfile. The minimum form_urlencoded
+version rises to the separately audited 1.2.3; features are unchanged. No build
+script or new filesystem, network, process, or environment access.
+"""
 
 [[audits.utf8-zero]]
 who = "Claude Code (review recorded for @alazarteka)"

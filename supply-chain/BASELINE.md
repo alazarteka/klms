@@ -4,14 +4,10 @@
 build scripts and procedural macros. It covers unexpected build/runtime effects,
 not correctness, memory safety, or independent cryptographic validation.
 
-The store retains 139 exact-version exemptions from the existing baseline and
-2 older clap/clap_builder exemptions that anchor the retained delta audits.
-The 32 audit records retain their original authors and scope. Added on
-2026-10-17: the `clap_complete` 4.6.9 -> 4.6.11 delta audit, which replaces
-Dependabot's #22, and full audits of the five shipping crates that had been
-pending (see below). Exemptions are
-trust debt, not audits. Do not advance or add one without recording the decision
-here; prefer a full or delta audit and remove unused exemptions.
+The store retains exact-version exemptions, including older versions used as
+anchors for delta audits. Exemptions are trust debt, not audits. Do not advance
+or add one without recording the decision here; prefer a full or delta audit
+and remove unused exemptions.
 
 Run `scripts/supply-chain.sh deny` and `scripts/supply-chain.sh vet` before
 compiling a changed dependency graph. Both tools are pinned and checksum-verified.
@@ -90,3 +86,11 @@ new exemptions:
   delta audit.
 
 Reviewer: pending `@alazarteka`.
+
+## 2026-12-04 url security maintenance
+
+`url` 2.5.9 fixes the `Url::origin()` stack overflow in RUSTSEC-2026-0592
+and requires `form_urlencoded` 1.2.3. The `safe-to-run` delta audits in
+`audits.toml` cover both upgrades. The `url` 2.5.8 and `form_urlencoded`
+1.2.2 exemptions remain only as anchors for those audits; neither exemption
+advances.
