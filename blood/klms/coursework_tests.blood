@@ -1,0 +1,182 @@
+namespace klms.parse
+
+priv fn work_course() -> klms.Course {
+    klms.Course {
+        id: "42",
+        reference: "course:42",
+        title: "Example course",
+        code: .None,
+        term: .None,
+        url: "$KLMS_BASE/course/view.php?id=42",
+    }
+}
+
+priv fn one_row_table(headers: str, row: str) -> str {
+    "<table><tr>$headers</tr><tr>$row</tr></table>"
+}
+
+test "Korean coursework parses with dates, weeks and canonical refs" {
+    let assignment = r#"<!-- Synthetic fixture; no captured account content. -->
+<main><table><thead><tr>
+  <th>No</th><th>주차(토픽)</th><th>제목</th><th>마감 일시</th><th>제출</th>
+</tr></thead><tbody><tr>
+  <td>1</td><td>2주차</td><td><a href="/mod/assign/view.php?id=7">Reading response</a></td>
+  <td>2030년 3월 17일(일요일) 오후 11:50</td><td>제출물 없음</td>
+</tr></tbody></table></main>
+"#
+    let rows = assignments(base_doc(assignment)?, work_course())?
+    assert rows[0].reference == "assign:7"
+    assert rows[0].week == Option.Some(2)
+    assert rows[0].due_at == Option.Some("2030-03-17T23:50:00+09:00")
+    assert rows[0].submission_status == Option.Some("제출물 없음")
+    let labels: Vec<(str, Option<u64>)> = [
+        ("2주차 2030.03.11 ~ 2030.03.17", .Some(2)),
+        ("2030.03.17", .None),
+        ("주차", .None),
+    ]
+    for c in labels {
+        let changed = assignments(base_doc(assignment.replace("2주차", c.0))?, work_course())?
+        assert changed[0].week == c.1
+    }
+    let quiz = r#"<!-- Synthetic fixture; no captured account content. -->
+<main><table><tr><th>No</th><th>주차(토픽)</th><th>제목</th><th>퀴즈그만하기</th><th>성적</th></tr>
+<tr><td>1</td><td>3주차</td><td><a href="/mod/quiz/view.php?id=8">Practice quiz</a></td>
+<td>2030년 3월 18일 오후 2:05</td><td>-</td></tr></table></main>
+"#
+    let quizzed = quizzes(base_doc(quiz)?, work_course())?
+    assert quizzed[0].reference == "quiz:8"
+    assert quizzed[0].week == Option.Some(3)
+    assert quizzed[0].closes_at == Option.Some("2030-03-18T14:05:00+09:00")
+    assert quizzed[0].grade is .None
+    let broken = assignment.replace("<th>제출</th>", "<th>제목</th>")
+    let result = try assignments(base_doc(broken)?, work_course())
+    assert result is .Err(_)
+}
+
+test "only visible empty messages in Korean and English are recognized" {
+    for page in [
+        "<main>이 강좌에는 과제물들이(가) 없습니다.</main>",
+        "<main>There are no assignments in this course.</main>",
+    ] {
+        assert assignments(base_doc(page)?, work_course())?.is_empty()
+    }
+    for page in [
+        "<main>이 강좌에는 퀴즈이(가) 없습니다.</main>",
+        "<main>No quizzes found.</main>",
+    ] {
+        assert quizzes(base_doc(page)?, work_course())?.is_empty()
+    }
+    for tag in ["script", "template", "style", "noscript"] {
+        let html = "<main>Changed page<$tag>There are no assignments</$tag></main>"
+        let result = try assignments(base_doc(html)?, work_course())
+        assert result is .Err(_)
+    }
+    let hidden = "<main>Changed page<div hidden>No quizzes found</div></main>"
+    let result = try quizzes(base_doc(hidden)?, work_course())
+    assert result is .Err(_)
+}
+
+test "report tables are recognized by their columns and unrelated ones skipped" {
+    let unrelated = "<table><tr><th>Date</th></tr><tr><td>2030-03-17</td></tr></table>"
+    let report = "$unrelated<table><tr><th>날짜</th><th>출석</th><th>결석</th></tr><tr><td>3월 17일</td><td>○</td><td></td></tr></table>"
+    let result = attendance(base_doc(report)?, "42")?
+    assert result.headers == ["날짜", "출석", "결석"]
+    assert result.rows.len() == 1
+    let refused = try attendance(base_doc(unrelated)?, "42")
+    assert refused is .Err(_)
+    let english = one_row_table(
+        "<th>Date</th><th>Attended</th><th>Absent</th>",
+        "<td>Aug 1</td><td>Y</td><td></td>",
+    )
+    assert attendance(base_doc(english)?, "42")?.rows.len() == 1
+
+    let korean = one_row_table("<th>성적 항목</th><th>백분율</th>", "<td>Practice</td><td>-</td>")
+    let graded = grades(base_doc(korean)?, "42")?
+    assert graded.headers == ["성적 항목", "백분율"]
+    let thead = "<table><thead><tr><th>Grade item</th><th>Percentage</th></tr></thead><tbody><tr><td>Quiz</td><td>90%</td></tr></tbody></table>"
+    assert grades(base_doc(thead)?, "42")?.rows.len() == 1
+}
+
+test "compact grade reports without optional columns are recognized" {
+    let sets: Vec<Vec<str>> = [
+        ["Grade item", "Grade", "Range", "Feedback"],
+        ["성적 항목", "성적", "범위", "피드백"],
+    ]
+    for headers in sets {
+        let cells = ""
+        for header in headers { cells.push("<th>$header</th>") }
+        let html = one_row_table(cells, "<td>Practice</td><td>-</td><td>0–10</td><td></td>")
+        let report = grades(base_doc(html)?, "42")?
+        assert report.headers == headers
+        assert report.rows.len() == 1
+    }
+    for html in [
+        "<table><tr><th>Grade item</th></tr></table>",
+        "<table><tr><th>Grade</th><th>Range</th></tr></table>",
+        "<table><tr><th>Percentage</th><th>Contribution</th></tr></table>",
+    ] {
+        let result = try grades(base_doc(html)?, "42")
+        assert result is .Err(_)
+    }
+}
+
+test "typed assignment and quiz indexes parse" {
+    let course = work_course()
+    course.code = .Some("CS.420")
+    let assignment_html = r#"<table><tr><th>No</th><th>Week</th><th>Name</th><th>Due date</th><th>Submit</th></tr>
+          <tr><td>1</td><td>week 2</td><td><a href='/mod/assign/view.php?id=7'>Written work</a></td><td>Tuesday, 17 March 2026, 11:59 PM</td><td>Submitted for grading</td></tr></table>"#
+    let rows = assignments(base_doc(assignment_html)?, course)?
+    assert rows[0].reference == "assign:7"
+    assert rows[0].week == Option.Some(2)
+    assert rows[0].due_at == Option.Some("2026-03-17T23:59:00+09:00")
+
+    let quiz_html = r#"<table><tr><th>No</th><th>Week</th><th>Name</th><th>Quiz closes</th><th>Grade</th></tr>
+          <tr><td>1</td><td>week 3</td><td><a href='view.php?id=8'>Attendance quiz</a></td><td>Saturday, 21 March 2026, 11:59 PM</td><td>-</td></tr></table>"#
+    let quizzed = quizzes(doc("$KLMS_BASE/mod/quiz/index.php?id=42", quiz_html)?, course)?
+    assert quizzed[0].reference == "quiz:8"
+    assert quizzed[0].url == "$KLMS_BASE/mod/quiz/view.php?id=8"
+    assert quizzed[0].closes_at == Option.Some("2026-03-21T23:59:00+09:00")
+}
+
+test "rows without identity are rejected and overlapping name columns are not mixed" {
+    let c = work_course()
+    let head = "<th>Week</th><th>Name</th><th>Due date</th>"
+    let missing_link = one_row_table(head, "<td>1</td><td>Written work</td><td>soon</td>")
+    let no_link = try assignments(base_doc(missing_link)?, c)
+    assert no_link is .Err(_)
+    let missing_id = one_row_table(
+        "<th>Week</th><th>Name</th><th>Quiz closes</th>",
+        "<td>1</td><td><a href='/mod/quiz/view.php'>Quiz</a></td><td>soon</td>",
+    )
+    let no_id = try quizzes(base_doc(missing_id)?, c)
+    assert no_id is .Err(_)
+
+    for id in ["", "oops", "-1", "7:8"] {
+        let assignment = one_row_table(
+            head,
+            "<td>1</td><td><a href='/mod/assign/view.php?id=$id'>Work</a></td><td>soon</td>",
+        )
+        let bad_assignment = try assignments(base_doc(assignment)?, c)
+        assert bad_assignment is .Err(_)
+        let quiz = assignment.replace("Due date", "Quiz closes").replace("/assign/", "/quiz/")
+        let bad_quiz = try quizzes(base_doc(quiz)?, c)
+        assert bad_quiz is .Err(_)
+    }
+    let html = "<table><tr><th>Week</th><th>Course name</th><th>Name</th><th>Due date</th></tr><tr><td>1</td><td><a href='/course/view.php?id=42'>Course</a></td><td><a href='/mod/assign/view.php?id=7'>Work</a></td><td>soon</td></tr></table>"
+    let rows = assignments(base_doc(html)?, c)?
+    assert rows[0].title == "Work"
+    assert rows[0].reference == "assign:7"
+    let qualified = html.replace("Course name", "Course").replace("<th>Name</th>", "<th>Assignment name</th>")
+    assert assignments(base_doc(qualified)?, c)?[0].reference == "assign:7"
+    for ambiguous in [
+        html.replace("<th>Name</th>", "<th>Assignment name</th>"),
+        html.replace("Course name", "Name"),
+    ] {
+        assert refusal(try assignments(base_doc(ambiguous)?, c)) == Option.Some(klms.Code.UpstreamShapeChanged)
+        let quiz = ambiguous.replace("Due date", "Quiz closes").replace("/assign/", "/quiz/")
+        assert refusal(try quizzes(base_doc(quiz)?, c)) == Option.Some(klms.Code.UpstreamShapeChanged)
+    }
+    let unlinked = html.replace("<a href='/mod/assign/view.php?id=7'>Work</a>", "Work")
+    let result = try assignments(base_doc(unlinked)?, c)
+    assert result is .Err(_)
+}

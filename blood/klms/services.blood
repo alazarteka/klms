@@ -1,0 +1,91 @@
+/// What the operations ask of the outside world. Each service is one kind of authority, so a
+/// function's `needs` says exactly how far it can reach.
+namespace klms
+
+/// A page KLMS answered with, and the address it was finally served from.
+pub struct Document {
+    pub url: std.url.Url
+    pub body: str
+}
+
+/// Pages that only list. Asking for one never opens an assignment, quiz, post or file.
+@derive(Eq, Show)
+pub enum Index {
+    Dashboard
+    Course { id: str }
+    /// Every week of a course whose default page shows only some.
+    AllWeeks { course: str }
+    Assignments { course: str }
+    Quizzes { course: str }
+    Board { id: str }
+    Calendar
+    Grades { course: str }
+    Attendance { course: str }
+}
+
+pub fn Index.path(i: Index) -> str {
+    match i {
+        .Dashboard => "/my/",
+        .Course { id } => "/course/view.php?id=$id",
+        .AllWeeks { course } => "/course/view.php?id=$course&section=0",
+        .Assignments { course } => "/mod/assign/index.php?id=$course",
+        .Quizzes { course } => "/mod/quiz/index.php?id=$course",
+        .Board { id } => "/mod/courseboard/view.php?id=$id",
+        .Calendar => "/calendar/view.php?view=upcoming",
+        .Grades { course } => "/grade/report/user/index.php?id=$course",
+        .Attendance { course } => "/local/lmsattendance/index.php?id=$course",
+    }
+}
+
+/// Lists: courses, coursework, boards, the calendar, grades and attendance.
+pub service Listing {
+    fn list(at: Index) -> Document fails { Failure }
+    /// Every course the account was ever enrolled in, past ones included.
+    fn enrolled() -> Vec<Course> fails { Failure }
+    fn site() -> Site
+}
+
+/// Opens one assignment, quiz or board post. KLMS may record that you viewed it.
+pub service Opening {
+    fn open(what: Ref) -> Document fails { Failure }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SessionTime {
+    pub remaining_seconds: u64
+    pub remaining: str
+    /// Reading the remaining time loads a page first, which can itself renew the session.
+    pub bootstrap_may_have_extended_session: bool
+    pub extended: bool
+}
+
+/// The signed-in session itself.
+pub service Session {
+    fn time(extend: bool) -> SessionTime fails { Failure }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Saved {
+    pub path: str
+    pub bytes: u64
+    pub source_url: str
+    pub content_type: Option<str>
+}
+
+/// Saves a course file to this computer. Never overwrites.
+pub service Files {
+    fn save(source: str, out: str) -> Saved fails { Failure }
+}
+
+/// The start of a response, as bytes.
+pub struct Head {
+    pub url: std.url.Url
+    pub content_type: Option<str>
+    pub bytes: Vec<u8>
+    pub truncated: bool
+}
+
+/// Reads any permitted address, for looking at what KLMS really sends.
+pub service Raw {
+    fn read(path: str, max_bytes: u64) -> Head fails { Failure }
+}

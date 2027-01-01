@@ -1,0 +1,119 @@
+namespace klms.parse
+
+priv const BOARD_URL: str = "https://klms.kaist.ac.kr/mod/courseboard/view.php?id=8"
+
+priv fn notice(html: str) -> klms.Reading fails { klms.Failure, std.Malformed } {
+    post(doc("https://klms.example/mod/courseboard/article.php?id=10&bwid=11", html)?)?
+}
+
+test "a board icon link before the titled link still yields the post" {
+    let html = "<table class='generaltable'><tr><td><a href='/mod/courseboard/article.php?id=8&bwid=9'><img alt=''></a></td><td><a href='/mod/courseboard/article.php?id=8&bwid=9'>Notice</a></td><td>2026-08-29</td></tr></table>"
+    let rows = board_posts(doc(BOARD_URL, html)?)?.items
+    assert rows.len() == 1
+    assert rows[0].id == "9"
+    assert rows[0].title == "Notice"
+}
+
+test "board completeness accepts other links to parsed posts" {
+    let html = "<table class='generaltable'><tr><td><a href='/mod/courseboard/article.php?id=8&bwid=9'>Notice</a><a href='/mod/courseboard/article.php?id=8&bwid=9&page=2'>Notice (page 2)</a><a href='/mod/courseboard/comment.php?id=8&bwid=9'>3 comments</a></td><td>2026-08-29</td></tr></table>"
+    let rows = board_posts(doc(BOARD_URL, html)?)?.items
+    assert rows.len() == 1
+    assert rows[0].id == "9"
+}
+
+test "board completeness fails for unknown post ids" {
+    let html = "<table class='generaltable'><tr><td><a href='/mod/courseboard/article.php?id=8&bwid=9'>Notice</a><a href='/mod/courseboard/comment.php?id=8&bwid=10'>3 comments</a></td><td>2026-08-29</td></tr></table>"
+    let page = doc(BOARD_URL, html)?
+    assert refusal(try board_posts(page)) == Option.Some(klms.Code.UpstreamShapeChanged)
+}
+
+test "posts parse and malformed ids are refused for typed references" {
+    let html = "<table class='generaltable'><tr><td><a href='/mod/courseboard/article.php?id=8&bwid=9'>Notice</a></td><td>2026-08-29</td></tr></table>"
+    for id in ["", "oops", "8:9"] {
+        let page = doc("https://klms.kaist.ac.kr/mod/courseboard/view.php?id=$id", html)?
+        let result = try board_posts(page)
+        assert result is .Err(_)
+    }
+    let rows = board_posts(doc(BOARD_URL, html)?)?.items
+    assert rows[0].id == "9"
+    assert rows[0].posted == Option.Some("2026-08-29")
+    let changed = doc(BOARD_URL, html.replace("bwid=9", "bwid=oops"))?
+    assert refusal(try board_posts(changed)) == Option.Some(klms.Code.UpstreamShapeChanged)
+}
+
+test "escaped launch forms are omitted from detail text" {
+    let html = r#"<body id='page-mod-lti-view' class='path-mod-lti cmid-7'><main><h1>Course tool</h1> &lt;form method=&quot;post&quot;&gt;&lt;input name=&quot;login_hint&quot; value=&quot;private-user-id&quot;/&gt;&lt;/form&gt; Ready</main>"#
+    let detail = reading(doc("https://klms.example/mod/lti/view.php?id=7", html)?, "lti")?
+    assert !detail.text.contains("private-user-id")
+    assert !detail.text.contains("login_hint")
+    assert detail.text.contains("Course tool")
+    assert detail.text.contains("Ready")
+}
+
+test "a board post reading uses the post id and keeps the board id" {
+    let detail = notice("<div class='courseboard_view'><div class='subject'><h3>Notice</h3></div><div class='content'>Body</div></div>")?
+    assert detail.id == Option.Some("11")
+    assert detail.board_id == Option.Some("10")
+    assert detail.reference == Option.Some("board-post:10:11")
+}
+
+test "a notice is only its subject, body and attachments" {
+    // Fictional content with the structural containers observed on KLMS.
+    let html = "<h1>Generic board heading</h1><div class='courseboard_view'><div class='subject'><h3>Exam schedule</h3></div><div class='info'><div class='writer'>Author</div><div class='hit'>Views : 10</div></div><div class='info'><div class='file'>Attachments</div><div class='files'><ul class='files'><li><a href='/pluginfile.php/1/notes.pdf'>Notes</a></li></ul></div></div><div class='content'><p>Discuss Views : 10, Next, and Enter password in class.</p><a href='https://example.org/reading'>Reading</a><a href='/pluginfile.php/1/notes.pdf'>Notes</a></div><div class='pre_next'><a href='/mod/courseboard/article.php?id=10&bwid=12'>Other post</a></div><div class='button_area'>List</div><div id='password_confirm'>Dialog wording</div></div>"
+    let first = notice(html)?
+    assert first.title == "Exam schedule"
+    assert first.text == "Discuss Views : 10, Next, and Enter password in class. Reading Notes"
+    assert first.links.len() == 2
+    for link in first.links {
+        assert !link.url.contains("article.php")
+    }
+    let changed_chrome = html
+        .replace("<div class='hit'>Views : 10", "<div class='hit'>Views : 11")
+        .replace("Other post", "Different neighbor")
+    let second = notice(changed_chrome)?
+    assert std.json.encode(first) == std.json.encode(second)
+}
+
+test "a notice requires an explicit title and body but allows an empty body" {
+    for html in [
+        "<main><h1>Notice</h1>Fallback is unsafe</main>",
+        "<div class='courseboard_view'><div class='content'>Body</div></div>",
+        "<div class='courseboard_view'><div class='subject'><h3>Title</h3></div></div>",
+    ] {
+        let page = doc("https://klms.example/mod/courseboard/article.php?id=10&bwid=11", html)?
+        assert refusal(try post(page)) == Option.Some(klms.Code.UpstreamShapeChanged)
+    }
+    let empty = notice("<div class='courseboard_view'><div class='subject'><h3>Title</h3></div><div class='content'></div></div>")?
+    assert empty.text.is_empty()
+}
+
+priv fn file_links(from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to { out.push("<a href='/pluginfile.php/$i'>File $i</a>") }
+    out
+}
+
+test "a notice caps its text and its combined links" {
+    let attachments = file_links(0, 60)
+    let body_links = file_links(50, 102)
+    let long = std.text.repeat("가", 100_001)
+    let html = "<div class='courseboard_view'><div class='subject'><h3>Title</h3></div><div class='info'><div class='files'>$attachments</div></div><div class='content'>$long$body_links</div></div>"
+    let detail = notice(html)?
+    assert detail.text_truncated
+    let count: u64 = 0
+    for _ in std.text.chars(detail.text) { count += 1 }
+    assert count == 100_000
+    assert detail.links_truncated
+    assert detail.links.len() == 100
+}
+
+test "links outside http are kept as written but scripts are dropped" {
+    let html = "<body id='page-mod-page-view' class='path-mod-page cmid-7'><main><h1>Contact</h1><a href='mailto:ta@example.test?subject=HW#top'>Mail the TA</a><a href=' tel:+82-42-000-0000 '>Office</a><a href='javascript:void(0)'>Toggle</a><a href='/pluginfile.php/1/a.pdf'>Slides</a></main>"
+    let detail = reading(doc("https://klms.example/mod/page/view.php?id=7", html)?, "page")?
+    let links: Vec<(str, str)> = [(link.title.clone(), link.url.clone()) for link in detail.links]
+    assert links == [
+        ("Mail the TA", "mailto:ta@example.test?subject=HW"),
+        ("Office", "tel:+82-42-000-0000"),
+        ("Slides", "https://klms.example/pluginfile.php/1/a.pdf"),
+    ]
+}

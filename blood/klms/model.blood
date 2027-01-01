@@ -1,0 +1,169 @@
+/// What the operations return. The field names, their order and their meaning are the JSON that
+/// every front end shows; an absent fact is `null`, never a guess.
+namespace klms
+
+@derive(std.Json, Eq, Show)
+pub struct Course {
+    pub id: str
+    @std.Json(rename: "ref")
+    pub reference: str
+    pub title: str
+    pub code: Option<str>
+    pub term: Option<str>
+    pub url: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LinkItem {
+    pub title: str
+    pub url: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Dashboard {
+    pub term: Option<str>
+    pub course_count: u64
+    pub courses: Vec<Course>
+    pub courses_complete: bool
+    pub upcoming_count: u64
+    pub upcoming: Vec<LinkItem>
+    pub upcoming_complete: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CourseDetail {
+    @std.Json(flatten: true)
+    pub course: Course
+    pub professors: Vec<str>
+    pub activity_count: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Activity {
+    pub id: Option<str>
+    @std.Json(rename: "ref")
+    pub reference: Option<str>
+    pub kind: str
+    pub title: str
+    pub week: Option<u64>
+    pub section: Option<str>
+    pub url: Option<str>
+    pub external: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Assignment {
+    pub id: str
+    @std.Json(rename: "ref")
+    pub reference: str
+    pub course_id: str
+    pub course_ref: str
+    pub week: Option<u64>
+    pub title: str
+    pub due_at: Option<str>
+    pub due_text: Option<str>
+    pub submission_status: Option<str>
+    pub url: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Quiz {
+    pub id: str
+    @std.Json(rename: "ref")
+    pub reference: str
+    pub course_id: str
+    pub course_ref: str
+    pub week: Option<u64>
+    pub title: str
+    pub closes_at: Option<str>
+    pub closes_text: Option<str>
+    pub grade: Option<str>
+    pub url: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CalendarEvent {
+    @std.Json(rename: "ref")
+    pub reference: Option<str>
+    pub kind: str
+    pub title: str
+    pub course_id: Option<str>
+    pub course: Option<str>
+    pub starts_at: Option<str>
+    pub when_text: Option<str>
+    pub url: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Notice {
+    @std.Json(rename: "ref")
+    pub reference: str
+    pub board_ref: str
+    pub course_id: str
+    pub course_ref: str
+    pub title: str
+    pub posted_at: Option<str>
+    pub posted_text: Option<str>
+    pub url: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BoardPost {
+    pub board_id: Option<str>
+    pub id: str
+    @std.Json(rename: "ref")
+    pub reference: Option<str>
+    pub title: str
+    pub posted: Option<str>
+    pub url: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CourseFile {
+    @std.Json(rename: "ref")
+    pub reference: Option<str>
+    pub id: Option<str>
+    pub kind: str
+    pub title: str
+    pub course_id: str
+    pub course_ref: str
+    pub week: Option<u64>
+    pub section: Option<str>
+    pub url: Option<str>
+    pub downloadable: bool
+}
+
+/// A table KLMS shows, kept as it is: grades or attendance.
+@derive(std.Json, Eq, Show)
+pub struct Report {
+    pub course_id: str
+    pub headers: Vec<str>
+    pub rows: Vec<Vec<str>>
+}
+
+/// One assignment, quiz or board post, as readable text and links.
+@derive(std.Json, Eq, Show)
+pub struct Reading {
+    pub id: Option<str>
+    @std.Json(omit_empty)
+    pub board_id: Option<str>
+    @std.Json(rename: "ref")
+    pub reference: Option<str>
+    pub kind: str
+    pub title: str
+    pub url: str
+    pub text: str
+    pub text_truncated: bool
+    pub links: Vec<LinkItem>
+    pub links_truncated: bool
+}
+
+/// The rows an operation found, whether KLMS showed all of them, and what was left out.
+pub struct Rows<T> {
+    pub items: Vec<T>
+    /// False when KLMS has more than it showed (another page, or an entry that could not be read).
+    pub complete: bool
+    pub warnings: Vec<str>
+}
+
+pub fn Rows.all<T>(move items: Vec<T>) -> Rows<T> { Rows { items, complete: true, warnings: [] } }

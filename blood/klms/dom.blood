@@ -1,0 +1,305 @@
+/// A parsed page and the small CSS subset the KLMS parsers use to read it.
+///
+/// Selectors cover: tag, `#id`, `.class`, `[a]`, `[a=v]`, `[a*=v]` (values may be quoted),
+/// `:first-child`, `:not([a])`, the descendant and child combinators, and comma lists. Results are
+/// in document order. Content inside `<template>` and `<noscript>` is never matched or read,
+/// because a browser would not show it.
+namespace klms
+
+pub struct Dom {
+    priv tree: html.Tree
+    priv parents: Vec<u64>
+    /// Inside (or itself) a `<template>` or `<noscript>`.
+    priv inert: Vec<bool>
+    /// Not shown to a reader: inert, a script or style, or hidden by attribute, itself or above.
+    priv hidden: Vec<bool>
+}
+
+@derive(Copy, Eq)
+priv enum AttrOp {
+    Present
+    Equals
+    Contains
+    Absent
+}
+
+priv struct AttrTest {
+    name: str
+    op: AttrOp
+    value: str
+}
+
+/// One element's conditions, and how it relates to the part before it.
+priv struct Compound {
+    child: bool
+    tag: str
+    attrs: Vec<AttrTest>
+    classes: Vec<str>
+    first_child: bool
+}
+
+pub fn Dom.read(page: str) -> Dom fails { Failure } {
+    // Input is already capped by the transport; the depth cap only stops pathological nesting.
+    let options = html.ParseOptions { max_depth: 2048, max_nodes: 2_000_000, max_attrs: 2_000_000 }
+    let tree = html.parse(std.bytes.of_str(page), options) catch {
+        _ => fail Failure.new(.LimitExceeded, "page is too large or too deeply nested to read safely"),
+    }
+    let count = tree.nodes().len()
+    let dom = Dom {
+        tree,
+        parents: Vec.filled(count, 0),
+        inert: Vec.filled(count, false),
+        hidden: Vec.filled(count, false),
+    }
+    // Arena ids only ever grow from parent to child, so one pass sees every parent first.
+    for id in 0..count {
+        let kids = dom.tree.children(id).to_vec()
+        for kid in kids {
+            dom.parents[kid] = id
+            dom.inert[kid] = dom.inert[id]
+            dom.hidden[kid] = dom.hidden[id]
+            let tag = dom.tag(kid).to_owned()
+            if tag == "template" || tag == "noscript" { dom.inert[kid] = true }
+            if dom.inert[kid] || tag == "script" || tag == "style" || dom.has(kid, "hidden")
+                || dom.attr(kid, "aria-hidden") == Option.Some("true") {
+                dom.hidden[kid] = true
+            }
+        }
+    }
+    dom
+}
+
+pub fn Dom.tag(dom: Dom, id: u64) -> view str from { dom } {
+    dom.tree.nodes()[id].tag[..]
+}
+
+pub fn Dom.attr(dom: Dom, id: u64, name: str) -> Option<str> {
+    match dom.tree.attr(id, name) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn Dom.has(dom: Dom, id: u64, name: str) -> bool { dom.tree.has_attr(id, name) }
+
+pub fn Dom.classes(dom: Dom, id: u64) -> Vec<str> {
+    klms.text.words(dom.attr(id, "class") ?? "")
+}
+
+/// Enclosing elements, nearest first.
+pub fn Dom.ancestors(dom: Dom, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = id
+    while at != 0 {
+        at = dom.parents[at]
+        if at != 0 { out.push(at) }
+    }
+    out
+}
+
+/// Every element under `root` (0 is the whole document) that matches `css`. Conditions on
+/// enclosing elements may be met above `root`.
+pub fn Dom.all(dom: Dom, root: u64, css: str) -> Vec<u64> {
+    let options = parse_selector(css)
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = reversed(dom.tree.children(root))
+    while (try stack.pop()) is .Ok(id) {
+        if dom.inert[id] { continue }
+        if options.any({ chain => dom.matches(id, chain, chain.len()) }) { out.push(id) }
+        for kid in reversed(dom.tree.children(id)) { stack.push(kid) }
+    }
+    out
+}
+
+pub fn Dom.first(dom: Dom, root: u64, css: str) -> Option<u64> {
+    let found = dom.all(root, css)
+    if found.is_empty() { .None } else { .Some(found[0]) }
+}
+
+/// Whether the document has any element matching `css`.
+pub fn Dom.any(dom: Dom, css: str) -> bool { dom.first(0, css) is .Some(_) }
+
+priv fn reversed(ids: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = ids.len()
+    while i > 0 {
+        i -= 1
+        out.push(ids[i])
+    }
+    out
+}
+
+/// Whether `id` matches the first `len` parts of `chain`, read right to left.
+priv fn Dom.matches(dom: Dom, id: u64, chain: Vec<Compound>, len: u64) -> bool {
+    if !dom.fits(id, chain[len - 1]) { return false }
+    if len == 1 { return true }
+    if chain[len - 1].child {
+        let up = dom.parents[id]
+        return up != 0 && dom.matches(up, chain, len - 1)
+    }
+    for up in dom.ancestors(id) {
+        if dom.matches(up, chain, len - 1) { return true }
+    }
+    false
+}
+
+priv fn Dom.fits(dom: Dom, id: u64, want: Compound) -> bool {
+    if dom.tree.nodes()[id].kind != html.Node.Kind.Element { return false }
+    if !want.tag.is_empty() && dom.tag(id) != want.tag { return false }
+    if !want.classes.is_empty() {
+        let have = dom.classes(id)
+        for name in want.classes {
+            if !have.contains(name) { return false }
+        }
+    }
+    for t in want.attrs {
+        let value = dom.attr(id, t.name)
+        let ok = match t.op {
+            .Present => value is .Some(_),
+            .Absent => value is .None,
+            .Equals => value == Option.Some(t.value.clone()),
+            .Contains => !t.value.is_empty() && (value ?? "").contains(t.value),
+        }
+        if !ok { return false }
+    }
+    if want.first_child {
+        for sibling in dom.tree.children(dom.parents[id]) {
+            if dom.tree.nodes()[sibling].kind == html.Node.Kind.Element { return sibling == id }
+        }
+    }
+    true
+}
+
+/// A selector as its comma-separated alternatives. Selectors are literals in this package, so a
+/// malformed one is a bug, and stops the program.
+priv fn parse_selector(css: str) -> Vec<Vec<Compound>> {
+    let options: Vec<Vec<Compound>> = []
+    for part in css.split(",") {
+        let chain: Vec<Compound> = []
+        let child = false
+        let at: u64 = 0
+        let src = klms.text.trim(part)
+        while at < src.len() {
+            let c = src.byte(at)
+            if c == ' ' {
+                at += 1
+            } else if c == '>' {
+                child = true
+                at += 1
+            } else {
+                chain.push(parse_compound(src, mut at, child))
+                child = false
+            }
+        }
+        assert !chain.is_empty() && !child
+        options.push(move chain)
+    }
+    options
+}
+
+priv fn parse_compound(src: str, mut at: u64, child: bool) -> Compound {
+    let out = Compound { child, tag: "", attrs: [], classes: [], first_child: false }
+    let start = at
+    while at < src.len() {
+        let c = src.byte(at)
+        if c == '#' {
+            at += 1
+            out.attrs.push(AttrTest { name: "id", op: .Equals, value: css_name(src, mut at) })
+        } else if c == '.' {
+            at += 1
+            out.classes.push(css_name(src, mut at))
+        } else if c == '[' {
+            out.attrs.push(attr_test(bracketed(src, mut at)))
+        } else if src[at..].starts_with(":first-child") {
+            out.first_child = true
+            at += 12
+        } else if src[at..].starts_with(":not(") {
+            at += 5
+            out.attrs.push(AttrTest { name: bracketed(src, mut at), op: .Absent, value: "" })
+            assert at < src.len() && src.byte(at) == ')'
+            at += 1
+        } else if at == start && is_css_name(c) {
+            out.tag = css_name(src, mut at)
+        } else {
+            break
+        }
+    }
+    assert at > start
+    out
+}
+
+priv fn is_css_name(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '-' || c == '_' }
+
+priv fn css_name(src: str, mut at: u64) -> str {
+    let from = at
+    while at < src.len() && is_css_name(src.byte(at)) { at += 1 }
+    assert at > from
+    src[from..at].clone()
+}
+
+/// The text inside the brackets at `at`, moving past them.
+priv fn bracketed(src: str, mut at: u64) -> str {
+    let from = at + 1
+    while at < src.len() && src.byte(at) != ']' { at += 1 }
+    assert at < src.len()
+    at += 1
+    src[from..at - 1].clone()
+}
+
+priv fn attr_test(inner: str) -> AttrTest {
+    let .Some(parts) = klms.text.cut(inner, "=") else {
+        return AttrTest { name: inner.clone(), op: .Present, value: "" }
+    }
+    let value = parts.1.replace("'", "").replace("\"", "")
+    if klms.text.before(parts.0, "*") is .Some(name) {
+        return AttrTest { name, op: .Contains, value }
+    }
+    AttrTest { name: parts.0.clone(), op: .Equals, value }
+}
+
+/// All text under `id`, with whitespace collapsed and a space between separate pieces.
+pub fn Dom.text(dom: Dom, id: u64) -> str {
+    let out = ""
+    for node in dom.text_nodes(id) {
+        if !dom.inert[node] { klms.text.squash_into(mut out, dom.tree.nodes()[node].text) }
+    }
+    out
+}
+
+/// Like [[Dom.text]], without what the page hides from a reader.
+pub fn Dom.visible_text(dom: Dom, id: u64) -> str {
+    let out = ""
+    for node in dom.text_nodes(id) {
+        if !dom.hidden[node] { klms.text.squash_into(mut out, dom.tree.nodes()[node].text) }
+    }
+    out
+}
+
+/// The text under `id` exactly as written.
+pub fn Dom.raw_text(dom: Dom, id: u64) -> str {
+    let out = ""
+    for node in dom.text_nodes(id) {
+        if !dom.inert[node] { out.push(dom.tree.nodes()[node].text) }
+    }
+    out
+}
+
+/// Nodes at or under `id` that carry text, in document order.
+priv fn Dom.text_nodes(dom: Dom, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = [id]
+    while (try stack.pop()) is .Ok(at) {
+        if !dom.tree.nodes()[at].text.is_empty() { out.push(at) }
+        for kid in reversed(dom.tree.children(at)) { stack.push(kid) }
+    }
+    out
+}
+
+/// The text of the first match that has any.
+pub fn Dom.first_text(dom: Dom, css: str) -> Option<str> {
+    for id in dom.all(0, css) {
+        let found = dom.text(id)
+        if !found.is_empty() { return .Some(found) }
+    }
+    .None
+}

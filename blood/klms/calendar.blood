@@ -1,0 +1,143 @@
+/// Parser for the upcoming-events calendar.
+namespace klms.parse
+
+pub struct Calendar {
+    pub events: Vec<klms.CalendarEvent>
+    /// False when there is a further page or an event without a clear link.
+    pub complete: bool
+    pub skipped: u64
+    /// Events that show a time this program cannot read.
+    pub unparsed_times: u64
+    pub undated: u64
+    pub missing_courses: u64
+}
+
+/// `today` (in Seoul) is what labels such as "Tomorrow" count from.
+pub fn calendar(page: klms.Document, today: std.time.Date) -> Calendar fails { klms.Failure } {
+    let dom = klms.Dom.read(page.body)?
+    if !dom.any(".calendarwrapper, [data-region=event-list-content]") {
+        fail klms.shape("calendar region is missing")
+    }
+    let out = Calendar { events: [], complete: !dom.any(klms.page.NEXT), skipped: 0, unparsed_times: 0, undated: 0, missing_courses: 0 }
+    let seen: std.Set<str> = std.Set.new()
+    for event in dom.all(0, """
+        .calendarwrapper .event, .calendarwrapper [data-region=event-list-item],
+        [data-region=event-list-content] .event, [data-region=event-list-content] [data-region=event-list-item]
+    """.replace("\n", " ")) {
+        let .Some(link) = event_link(dom, event, page.url) else {
+            // A recognizable event without a clear link means the list is incomplete.
+            if dom.has(event, "data-event-id") || dom.attr(event, "data-region") == Option.Some("event-list-item") {
+                out.skipped += 1
+                out.complete = false
+            }
+            continue
+        }
+        let (row, identity) = calendar_event(dom, event, link, page.url, today)
+        if seen.contains(identity) { continue }
+        seen.insert(identity)
+        if row.starts_at is .None {
+            if row.when_text is .None { out.undated += 1 } else { out.unparsed_times += 1 }
+        }
+        if row.course_id is .None { out.missing_courses += 1 }
+        out.events.push(row)
+    }
+    out
+}
+
+priv struct EventLink {
+    title: str
+    url: std.url.Url
+}
+
+priv fn calendar_event(
+    dom: klms.Dom, event: u64, link: EventLink, base: std.url.Url, today: std.time.Date,
+) -> (klms.CalendarEvent, str) {
+    let kind = klms.text.after(dom.attr(event, "data-event-component") ?? "", "mod_")
+        ?? klms.module_name(link.url) ?? "event"
+    let reference: Option<str> = match klms.Ref.of_activity(kind, .None, .Some(link.url.clone())) {
+        .Some(r) if kind != "event" => .Some(r.text()),
+        _ => .None,
+    }
+    let title = ""
+    if dom.first(event, ".card-header .name, h3.name, [data-region=event-name]") is .Some(id) {
+        title = dom.visible_text(id)
+    }
+    if title.is_empty() { title = link.title.clone() }
+    let (starts_at, when_text) = event_time(dom, event, base, today)
+    let course_id = dom.attr(event, "data-course-id")
+    let course: Option<str> = .None
+    if dom.first(event, "a[href*='course/view.php']") is .Some(a) {
+        let name = dom.text(a)
+        if !name.is_empty() { course = .Some(name) }
+        if klms.page.href(dom, a, base) is .Some(url) {
+            if klms.link.id(url, ["id"]) is .Some(id) { course_id = .Some(id) }
+        }
+    }
+    let number = dom.attr(event, "data-event-id") ?? dom.attr(event, "data-eventid") ?? ""
+    let identity = if number.is_empty() { "${link.url.text}|${starts_at ?? ""}|$title" } else { "event:$number" }
+    (klms.CalendarEvent {
+        reference, kind, title, course_id, course, starts_at, when_text, url: klms.link.display(link.url),
+    }, identity)
+}
+
+/// The activity an event is about, from its title and action links only: its description may link
+/// to unrelated activities. Links that disagree mean it cannot be told.
+priv fn event_link(dom: klms.Dom, event: u64, base: std.url.Url) -> Option<EventLink> {
+    let found: Option<EventLink> = .None
+    for anchor in dom.all(event, ".card-header a[href], .card-footer a[href], h3.name a[href], [data-region=event-name] a[href]") {
+        let url = klms.page.href(dom, anchor, base) ?? { continue }
+        if !klms.link.same_origin(url, base) { continue }
+        if !klms.page.is_module_view(url) && url.path != "/calendar/event.php" { continue }
+        let id = klms.link.id(url, ["id"]) ?? { continue }
+        // An action only identifies the activity; the rest of its address is dropped.
+        let plain = std.url.parse(klms.link.with_query(url, "id=$id")) catch { _ => continue }
+        if found is .Some(first) {
+            if first.url.text != plain.text { return .None }
+        } else {
+            found = .Some(EventLink { title: dom.text(anchor), url: plain })
+        }
+    }
+    found
+}
+
+/// When an event starts, and how the page words it.
+priv fn event_time(dom: klms.Dom, event: u64, base: std.url.Url, today: std.time.Date) -> (Option<str>, Option<str>) {
+    let time = dom.first(event, "time")
+    let place = dom.first(event, ".description > .row:first-child, [data-region=event-date], .eventdate")
+    let stamp = dom.attr(event, "data-event-timestart")
+    if stamp is .None { stamp = dom.attr(event, "data-timestart") }
+    let machine: Option<str> = .None
+    let words: Option<str> = .None
+    if time is .Some(id) {
+        machine = dom.attr(id, "datetime")
+        words = filled(dom.visible_text(id))
+    }
+    let linked: Option<str> = .None
+    if place is .Some(id) {
+        linked = linked_time(dom, id, base)
+        if words is .None { words = filled(dom.visible_text(id)) }
+    }
+    let starts = from_epoch(stamp)
+    if starts is .None && machine is .Some(text) { starts = klms.date.normalize(text) }
+    if starts is .None { starts = from_epoch(linked) }
+    if starts is .None && words is .Some(text) { starts = klms.date.calendar_datetime(text, today) }
+    let claimed = stamp is .Some(_) || linked is .Some(_) || machine is .Some(_)
+    if starts is .None && words is .None && claimed { words = .Some("[unrecognized event timestamp]") }
+    (starts, words)
+}
+
+priv fn filled(move s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(s) } }
+
+priv fn linked_time(dom: klms.Dom, place: u64, base: std.url.Url) -> Option<str> {
+    for anchor in dom.all(place, "a[href]") {
+        let url = klms.page.href(dom, anchor, base) ?? { continue }
+        if !klms.link.same_origin(url, base) || url.path != "/calendar/view.php" { continue }
+        if klms.link.value(url, "time") is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv fn from_epoch(stamp: Option<str>) -> Option<str> {
+    let n: i64 = (try std.num.parse_i64(stamp.clone()?)).ok()?
+    klms.date.epoch_to_seoul(n)
+}

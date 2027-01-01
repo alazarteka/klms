@@ -1,0 +1,109 @@
+/// SEED-CBC encryption with ANSI X9.23 padding. KAIST's sign-in page encrypts the login form
+/// this way before posting it. TLS protects the connection; this is a protocol requirement.
+/// Table lookups are not constant-time, so do not reuse this where timing can be observed.
+namespace seed
+
+const BLOCK: u64 = 16
+
+/// The key and the IV must each be exactly 16 bytes.
+@derive(Eq, Show, Copy)
+pub struct BadLength {}
+
+/// Encrypts `plain` and always adds 1 to 16 padding bytes: zeros, then the padding length.
+pub fn encrypt_cbc_x923(key: [u8], iv: [u8], plain: [u8]) -> Vec<u8> fails { BadLength } {
+    if key.len() != BLOCK || iv.len() != BLOCK { fail BadLength {} }
+    let round_keys = expand_key(key)
+    let pad = BLOCK - plain.len() % BLOCK
+    let total = plain.len() + pad
+    let out: Vec<u8> = Vec.with_capacity(total)
+    let c0 = load(iv, 0)
+    let c1 = load(iv, 4)
+    let c2 = load(iv, 8)
+    let c3 = load(iv, 12)
+    let at: u64 = 0
+    while at < total {
+        let block: [u8; 16] = [0; 16]
+        for i in 0..BLOCK {
+            if at + i < plain.len() { block[i] = plain[at + i] }
+        }
+        if at + BLOCK == total { block[15] = pad.to_u8() }
+        let l0 = load(block, 0) ^ c0
+        let l1 = load(block, 4) ^ c1
+        let r0 = load(block, 8) ^ c2
+        let r1 = load(block, 12) ^ c3
+        for round in 0..8 {
+            let a = mix(r0, r1, round_keys[4 * round], round_keys[4 * round + 1])
+            l0 = l0 ^ a.0
+            l1 = l1 ^ a.1
+            let b = mix(l0, l1, round_keys[4 * round + 2], round_keys[4 * round + 3])
+            r0 = r0 ^ b.0
+            r1 = r1 ^ b.1
+        }
+        c0 = r0
+        c1 = r1
+        c2 = l0
+        c3 = l1
+        store(mut out, c0)
+        store(mut out, c1)
+        store(mut out, c2)
+        store(mut out, c3)
+        at += BLOCK
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn expand_key(key: [u8]) -> [u32; 32] {
+    let out: [u32; 32] = [0; 32]
+    let k0 = load(key, 0)
+    let k1 = load(key, 4)
+    let k2 = load(key, 8)
+    let k3 = load(key, 12)
+    for i in 0..16 {
+        out[2 * i] = substitute(k0 + k2 - ROUND_CONSTANTS[i])
+        out[2 * i + 1] = substitute(k1 - k3 + ROUND_CONSTANTS[i])
+        if i % 2 == 0 {
+            let low = (k1 >> 8) | (k0 << 24)
+            k0 = (k0 >> 8) | (k1 << 24)
+            k1 = low
+        } else {
+            let low = (k3 << 8) | (k2 >> 24)
+            k2 = (k2 << 8) | (k3 >> 24)
+            k3 = low
+        }
+    }
+    out
+}
+
+/// RFC 4269's F function.
+@overflow(wrap)
+priv fn mix(r0: u32, r1: u32, key0: u32, key1: u32) -> (u32, u32) {
+    let a = r0 ^ key0
+    let b = substitute(r1 ^ key1 ^ a)
+    let c = substitute(a + b)
+    let d = substitute(b + c)
+    (c + d, d)
+}
+
+/// RFC 4269's G function: one box lookup per byte, spread across the word and masked.
+priv fn substitute(x: u32) -> u32 {
+    (spread(S0[(x & 0xff).to_u64()]) & 0x3fcff3fc)
+        ^ (spread(S1[((x >> 8) & 0xff).to_u64()]) & 0xfc3fcff3)
+        ^ (spread(S0[((x >> 16) & 0xff).to_u64()]) & 0xf3fc3fcf)
+        ^ (spread(S1[(x >> 24).to_u64()]) & 0xcff3fc3f)
+}
+
+priv fn spread(b: u8) -> u32 {
+    b.to_u32() * 0x01010101
+}
+
+priv fn load(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24) | (bytes[at + 1].to_u32() << 16) | (bytes[at + 2].to_u32() << 8) | bytes[at + 3].to_u32()
+}
+
+priv fn store(mut out: Vec<u8>, word: u32) {
+    out.push((word >> 24).to_u8())
+    out.push(((word >> 16) & 0xff).to_u8())
+    out.push(((word >> 8) & 0xff).to_u8())
+    out.push((word & 0xff).to_u8())
+}

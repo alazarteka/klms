@@ -1,0 +1,216 @@
+/// Helpers every page parser shares: which page this is, its tables, and its links.
+namespace klms.page
+
+/// KLMS pages mark a further page in one of these ways.
+pub const NEXT: str = "a[rel=next], .pagination .next a, a[data-page-number][aria-label*=Next]"
+
+pub fn href(dom: klms.Dom, id: u64, base: std.url.Url) -> Option<std.url.Url> {
+    klms.link.web(base, dom.attr(id, "href")?)
+}
+
+/// Whether a path is `/mod/<kind>/view.php`, wherever KLMS is mounted.
+pub fn is_module_view(url: std.url.Url) -> bool {
+    let .Some(parts) = klms.text.rcut(url.path, "/mod/") else { return false }
+    let kind = klms.text.before(parts.1, "/view.php") ?? ""
+    !kind.is_empty() && !kind.contains("/")
+}
+
+/// Refuses a page whose body does not say it is this course (`kind` "course") or module.
+pub fn identify(dom: klms.Dom, kind: str, id: Option<str>) fails { klms.Failure } {
+    let course = kind == "course"
+    for body in dom.all(0, "body") {
+        let classes = dom.classes(body)
+        let name = dom.attr(body, "id") ?? ""
+        let right_kind = if course { name.starts_with("page-course-view-") }
+            else { name == "page-mod-$kind-view" && classes.contains("path-mod-$kind") }
+        if !right_kind { continue }
+        let .Some(wanted) = id else { return }
+        for class in classes {
+            let found = klms.text.after(class, if course { "course-" } else { "cmid-" }) ?? ""
+            if klms.text.same_number(found, wanted) { return }
+        }
+    }
+    fail klms.shape("page body does not identify the expected course or module")
+}
+
+/// Links that are shown but never fetched: other schemes are redacted like any address, and only
+/// `mailto:` and `tel:` are kept among those that are not hierarchical.
+priv fn foreign_link(href: str) -> Option<str> {
+    let text = klms.text.trim(href)
+    let url = (try std.url.parse(text)).ok()?
+    if klms.text.among(url.scheme, ["http", "https", "javascript", "data"]) { return .None }
+    if url.path.starts_with("/") || url.text.starts_with("${url.scheme}://") { return .Some(klms.link.display(url)) }
+    if url.scheme != "mailto" && url.scheme != "tel" { return .None }
+    .Some(text.split("#")[0].clone())
+}
+
+/// Titled links, each address once, at most `limit`.
+pub fn links(dom: klms.Dom, anchors: Vec<u64>, base: std.url.Url, limit: u64) -> Vec<klms.LinkItem> {
+    let out: Vec<klms.LinkItem> = []
+    let seen: std.Set<str> = std.Set.new()
+    for id in anchors {
+        if out.len() == limit { break }
+        let title = dom.text(id)
+        let target = dom.attr(id, "href") ?? { continue }
+        let shown: Option<str> = match klms.link.web(base, target) {
+            .Some(url) => .Some(klms.link.display(url)),
+            .None => foreign_link(target),
+        }
+        let .Some(url) = shown else { continue }
+        if title.is_empty() || seen.contains(url) { continue }
+        seen.insert(url.clone())
+        out.push(klms.LinkItem { title, url })
+    }
+    out
+}
+
+pub fn cells(dom: klms.Dom, row: u64) -> Vec<str> {
+    [dom.text(cell) for cell in dom.all(row, "th, td")]
+}
+
+/// A column title in one form, whether KLMS wrote it in English or Korean.
+pub fn header(raw: str) -> str {
+    let text = klms.text.squash(raw)
+    match text.replace(" ", "") {
+        "주차" | "주차(토픽)" => "week",
+        "제목" => "name",
+        "마감일시" | "마감일" => "due date",
+        "제출" | "제출상태" => "submit",
+        "퀴즈그만하기" | "퀴즈종료" => "quiz closes",
+        "성적" => "grade",
+        "성적항목" => "grade item",
+        "범위" => "range",
+        "피드백" => "feedback",
+        "백분율" => "percentage",
+        "강의합계에대한기여도" => "contribution",
+        "날짜" => "date",
+        "출석" => "attended",
+        "결석" => "absent",
+        _ => klms.text.lower(text),
+    }
+}
+
+/// The first table whose column titles satisfy `ok`.
+pub fn table(dom: klms.Dom, ok: Vec<str> -> bool) -> Option<u64> {
+    for id in dom.all(0, "table") {
+        let headers: Vec<str> = match dom.first(id, "tr") {
+            .Some(row) => [header(c) for c in cells(dom, row)],
+            .None => [],
+        }
+        if ok(headers) { return .Some(id) }
+    }
+    .None
+}
+
+/// One data row of a table, its cells looked up by column title.
+pub struct Row {
+    priv headers: Vec<str>
+    priv texts: Vec<str>
+    priv hrefs: Vec<Option<str>>
+}
+
+pub fn rows(dom: klms.Dom, table: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let trs = dom.all(table, "tr")
+    if trs.is_empty() { return out }
+    let headers: Vec<str> = [header(c) for c in cells(dom, trs[0])]
+    for i in 1..trs.len() {
+        let tds = dom.all(trs[i], "th, td")
+        if tds.is_empty() { continue }
+        let hrefs: Vec<Option<str>> = []
+        for td in tds {
+            hrefs.push(match dom.first(td, "a[href]") {
+                .Some(a) => dom.attr(a, "href"),
+                .None => .None,
+            })
+        }
+        out.push(Row { headers: headers.clone(), texts: [dom.text(td) for td in tds], hrefs })
+    }
+    out
+}
+
+/// The cell under `name`. An exact column title wins over one that only contains it; either way
+/// two candidates are refused, since picking one would be a guess.
+priv fn Row.find(row: Row, name: str) -> Option<u64> fails { klms.Failure } {
+    let exact: Vec<u64> = []
+    let partial: Vec<u64> = []
+    for i in 0..row.headers.len() {
+        if i >= row.texts.len() { break }
+        if row.headers[i] == name { exact.push(i) }
+        if row.headers[i].contains(name) { partial.push(i) }
+    }
+    let found = if exact.is_empty() { partial } else { exact }
+    if found.len() > 1 {
+        fail klms.shape("coursework table has ambiguous ${klms.text.quoted(name)} columns")
+    }
+    if found.is_empty() { .None } else { .Some(found[0]) }
+}
+
+/// The text under `name`; `-` and blank mean there is none.
+pub fn Row.value(row: Row, name: str) -> Option<str> fails { klms.Failure } {
+    let .Some(i) = row.find(name)? else { return .None }
+    if row.texts[i].is_empty() || row.texts[i] == "-" { .None } else { .Some(row.texts[i].clone()) }
+}
+
+pub fn Row.link(row: Row, name: str, base: std.url.Url) -> Option<std.url.Url> fails { klms.Failure } {
+    let .Some(i) = row.find(name)? else { return .None }
+    let .Some(target) = row.hrefs[i].clone() else { return .None }
+    klms.link.web(base, target)
+}
+
+/// The week number in `Week 3`, `3주차` or a longer label holding one.
+pub fn week(label: str) -> Option<u64> {
+    let lower = klms.text.lower(label)
+    if klms.text.cut(lower, "week") is .Some(parts) { return first_number(parts.1) }
+    let head = klms.text.trim(klms.text.cut(lower, "주차")?.0)
+    let at = head.len()
+    while at > 0 && std.text.is_ascii_digit(head.byte(at - 1)) { at -= 1 }
+    small(head[at..])
+}
+
+priv fn first_number(s: str) -> Option<u64> {
+    let from: u64 = 0
+    while from < s.len() && !std.text.is_ascii_digit(s.byte(from)) { from += 1 }
+    let to = from
+    while to < s.len() && std.text.is_ascii_digit(s.byte(to)) { to += 1 }
+    small(s[from..to])
+}
+
+priv fn small(digits: str) -> Option<u64> {
+    let n = klms.text.number(digits)?
+    if n > 4_294_967_295 { .None } else { .Some(n) }
+}
+
+/// The main content as plain text, with any pasted form or script source taken out.
+pub fn content_text(dom: klms.Dom) -> str {
+    match content(dom) {
+        .Some(id) => without_markup(dom.visible_text(id)),
+        .None => "",
+    }
+}
+
+pub fn content(dom: klms.Dom) -> Option<u64> {
+    for css in ["#region-main", "[role=main]", "main", "body"] {
+        if dom.first(0, css) is .Some(id) { return .Some(id) }
+    }
+    .None
+}
+
+/// Launch forms sometimes appear as visible text; their fields are secrets.
+pub fn without_markup(move text: str) -> str {
+    let found = false
+    for tag in ["form", "script"] {
+        loop {
+            let lower = klms.text.lower(text)
+            let start = lower.find("<$tag") catch { _ => break }
+            let closing = "</$tag>"
+            let end: u64 = match try std.text.find_from(lower, closing, start) {
+                .Ok(at) => at + closing.len(),
+                .Err(_) => text.len(),
+            }
+            text = "${text[..start]} [embedded launch data omitted] ${text[end..]}"
+            found = true
+        }
+    }
+    if found { klms.text.squash(text) } else { text }
+}

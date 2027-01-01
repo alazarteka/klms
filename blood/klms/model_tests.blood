@@ -1,0 +1,15 @@
+namespace klms
+
+test "json keeps field order, writes null for absent facts, and flattens the course" {
+    let course = Course { id: "1", reference: "course:1", title: "T", code: .None, term: .None, url: "u" }
+    let detail = CourseDetail { course, professors: ["P"], activity_count: 2 }
+    assert std.json.encode(detail)
+        == r#"{"id":"1","ref":"course:1","title":"T","code":null,"term":null,"url":"u","professors":["P"],"activity_count":2}"#
+}
+
+test "a reading names its board only for board posts" {
+    let r = Reading { id: .None, board_id: .None, reference: .None, kind: "assign", title: "t", url: "u",
+        text: "", text_truncated: false, links: [], links_truncated: false }
+    assert !std.json.encode(r).contains("board_id")
+    assert std.json.encode(r).contains("\"id\":null")
+}

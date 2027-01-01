@@ -1,0 +1,119 @@
+/// The one failure every KLMS operation can raise. `Code` is a closed set so callers can match on
+/// it; the names and exit statuses are part of the program's public contract.
+namespace klms
+
+@derive(Copy, Eq, Show)
+pub enum Code {
+    Usage
+    AuthRequired
+    CredentialsRejected
+    CodeIncorrect
+    CodeExpired
+    AuthProtocolChanged
+    CodeRequired
+    PermissionDenied
+    NetworkError
+    HttpError
+    UpstreamShapeChanged
+    UpstreamError
+    ConfigError
+    LimitExceeded
+    NotFound
+    InternalError
+    ContentUnavailable
+}
+
+pub fn Code.name(c: Code) -> str {
+    match c {
+        .Usage => "USAGE",
+        .AuthRequired => "AUTH_REQUIRED",
+        .CredentialsRejected => "CREDENTIALS_REJECTED",
+        .CodeIncorrect => "CODE_INCORRECT",
+        .CodeExpired => "CODE_EXPIRED",
+        .AuthProtocolChanged => "AUTH_PROTOCOL_CHANGED",
+        .CodeRequired => "CODE_REQUIRED",
+        .PermissionDenied => "PERMISSION_DENIED",
+        .NetworkError => "NETWORK_ERROR",
+        .HttpError => "HTTP_ERROR",
+        .UpstreamShapeChanged => "UPSTREAM_SHAPE_CHANGED",
+        .UpstreamError => "UPSTREAM_ERROR",
+        .ConfigError => "CONFIG_ERROR",
+        .LimitExceeded => "LIMIT_EXCEEDED",
+        .NotFound => "NOT_FOUND",
+        .InternalError => "INTERNAL_ERROR",
+        .ContentUnavailable => "CONTENT_UNAVAILABLE",
+    }
+}
+
+pub fn Code.exit_status(c: Code) -> u8 {
+    match c {
+        .Usage => 2,
+        .AuthRequired | .CredentialsRejected | .CodeIncorrect | .CodeExpired => 10,
+        .AuthProtocolChanged => 11,
+        .CodeRequired => 12,
+        .PermissionDenied => 13,
+        .NetworkError => 20,
+        .HttpError => 21,
+        .UpstreamShapeChanged => 30,
+        .UpstreamError => 31,
+        .ConfigError => 40,
+        .LimitExceeded => 41,
+        .NotFound => 44,
+        .InternalError => 50,
+        .ContentUnavailable => 55,
+    }
+}
+
+priv fn Code.default_hint(c: Code) -> Option<str> {
+    match c {
+        .AuthRequired => .Some("Run `klms auth login` to sign in again. `klms auth extend` only extends a session that is still valid."),
+        .CodeExpired => .Some("Run `klms auth login` to request a new verification code."),
+        .CodeIncorrect => .Some("Run `klms auth login` and enter the newest six-digit code."),
+        .CredentialsRejected => .Some("Check the credentials and retry `klms auth login --method password`."),
+        .AuthProtocolChanged => .Some("KAIST SSO may have changed; update klms and retry."),
+        .UpstreamShapeChanged => .Some("KLMS may have changed its markup; rerun with the latest klms release."),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct Failure {
+    pub code: Code
+    pub message: str
+    pub hint: Option<str>
+    /// Extra facts for programs, as one encoded JSON value.
+    pub details: Option<str>
+}
+
+pub fn Failure.new(code: Code, move message: str) -> Failure {
+    Failure { code, message, hint: code.default_hint(), details: .None }
+}
+
+pub fn Failure.with_hint(move f: Failure, move hint: str) -> Failure {
+    Failure { hint: .Some(hint), ..f }
+}
+
+pub fn Failure.with_details(move f: Failure, move json: str) -> Failure {
+    Failure { details: .Some(json), ..f }
+}
+
+/// KLMS answered, but not with a page this program understands.
+pub fn shape(move message: str) -> Failure { Failure.new(.UpstreamShapeChanged, move message) }
+
+pub fn usage(move message: str) -> Failure { Failure.new(.Usage, move message) }
+
+pub fn expired_session() -> Failure {
+    Failure.new(.AuthRequired, "the saved KLMS session is missing or expired")
+}
+
+pub fn http_status(status: u16, path: str) -> Failure {
+    match status {
+        401 => Failure.new(.AuthRequired, "KLMS rejected authentication for $path"),
+        403 => Failure.new(.PermissionDenied, "KLMS denied access to $path")
+            .with_hint("Confirm that this resource belongs to your account and is still available."),
+        404 => Failure.new(.NotFound, "KLMS resource was not found: $path"),
+        408 | 425 | 429 => Failure.new(.NetworkError, "KLMS returned HTTP $status for $path"),
+        s if s >= 500 && s < 600 => Failure.new(.NetworkError, "KLMS returned HTTP $status for $path"),
+        _ => Failure.new(.HttpError, "KLMS returned HTTP $status for $path"),
+    }
+}

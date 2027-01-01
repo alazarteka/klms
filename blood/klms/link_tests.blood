@@ -1,0 +1,72 @@
+namespace klms
+
+test "display strips userinfo and sensitive query values" {
+    let url = std.url.parse("https://user:pass@klms.kaist.ac.kr/view.php?id=7&sesskey=secret&forcedownload=1#access_token=fragment-secret")?
+    let safe = klms.link.display(url)
+    for hidden in ["user", "pass", "secret", "#"] {
+        assert !safe.contains(hidden)
+    }
+    assert safe.contains("id=7") && safe.contains("forcedownload=1")
+}
+
+// The Rust test also bounds the time taken; this package declares no clock capability.
+test "a repeated same-scheme join keeps the origin and the remaining path" {
+    let base = std.url.parse("https://klms.kaist.ac.kr/a/b?old=1")?
+    let reference = "${std.text.repeat("https:", 100_000)}x"
+    let joined = klms.link.web(base, reference) ?? { assert false; return }
+    assert klms.link.same_origin(joined, base)
+    assert joined.path == "/a/${reference[6..]}"
+    assert joined.query is .None
+}
+
+test "hostile references preserve origin and userinfo boundaries" {
+    let base = std.url.parse("https://klms.kaist.ac.kr/a/b")?
+    let cases: Vec<(str, bool, bool)> = [
+        ("https://evil.test@klms.kaist.ac.kr/p", true, true),
+        ("https://klms.kaist.ac.kr@evil.test/p", false, true),
+        ("https://user:p@evil.test@klms.kaist.ac.kr/p", true, true),
+        ("https://:pass@klms.kaist.ac.kr/p", true, true),
+        ("https://@klms.kaist.ac.kr/p", true, false),
+        (r"https://klms.kaist.ac.kr\@evil.test/p", true, false),
+        (r"\\evil.test\p", false, false),
+        ("https://klms.kaist.ac.kr./p", false, false),
+        ("https://klms.kaist.ac.kr:444/p", false, false),
+        ("https://KLMS.KAIST.AC.KR:443/p", true, false),
+        ("\0 \thttps://klms.kaist.ac.kr/p\r\n", true, false),
+        ("https://kl\nms.kaist.ac.kr/p", true, false),
+        ("https://klms.kaist.ac.kr/p%0d%0aX:evil", true, false),
+    ]
+    // Every case is checked before asserting, so one report names every wrong one.
+    let wrong = ""
+    for i in 0..cases.len() {
+        match klms.link.web(base, cases[i].0) {
+            .Some(url) => {
+                let same = klms.link.same_origin(url, base)
+                let userinfo = klms.link.has_userinfo(url)
+                if same != cases[i].1 || userinfo != cases[i].2 {
+                    wrong.push("case $i: same_origin=$same userinfo=$userinfo url=${url.text}; ")
+                }
+            },
+            .None => wrong.push("case $i: refused; "),
+        }
+    }
+    assert wrong == ""
+    for reference in [
+        "https://klms.kaist.ac.kr\0.evil.test/p",
+        "https://klms.kaist.ac.kr%2fevil/p",
+        "https://[:::]/p",
+    ] {
+        if klms.link.web(base, reference) is .Some(url) {
+            wrong.push("accepted $reference as host=${url.host}; ")
+        }
+    }
+    assert wrong == ""
+}
+
+test "queries and form bodies use standard urlencoded rules" {
+    let url = std.url.parse("https://a.test/mod/quiz/view.php?id=%37&id=8")?
+    assert klms.link.value(url, "id") == Option.Some("7")
+    assert klms.link.value(url, "missing") is .None
+    assert klms.link.form([]) == ""
+    assert klms.link.form([("u", "a b"), ("p", "x&y=z*~한")]) == "u=a+b&p=x%26y%3Dz*%7E%ED%95%9C"
+}

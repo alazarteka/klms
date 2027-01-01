@@ -1,0 +1,84 @@
+namespace klms.parse
+
+priv const CALENDAR_CARD: str = r#"<!-- Synthetic structure matching the KLMS calendar card; no account content. -->
+<main class="calendarwrapper"><div class="event m-t-1"><div class="card rounded">
+  <div class="box card-header clearfix calendar_event_course">
+    <div class="commands"><a href="/mod/assign/view.php?id=7&amp;action=editsubmission">제출 추가</a></div>
+    <h3 class="name d-inline-block">Reading response is due</h3>
+  </div>
+  <div class="description card-body">
+    <div class="row"><div class="col-1"></div><div class="col-11">
+      <a href="/calendar/view.php?view=day&amp;time=1899989400">내일</a>, 23:50
+    </div></div>
+    <div class="row"><div class="description-content col-11">An unrelated date in body prose: 2099-01-01.</div></div>
+    <div class="row"><div class="col-11"><a href="/course/view.php?id=42">Example course</a></div></div>
+  </div>
+  <div class="card-footer"><a href="/mod/assign/view.php?id=7&amp;action=editsubmission">제출 추가</a></div>
+</div></div></main>
+"#
+
+priv fn on_day(html: str, day: str) -> Calendar fails { klms.Failure, std.Malformed } {
+    let today = klms.date.parse_day(day) ?? fail klms.shape("bad test day")
+    calendar(base_doc(html)?, today)?
+}
+
+priv fn wrapped(inner: str) -> Calendar fails { klms.Failure, std.Malformed } {
+    on_day("<main class='calendarwrapper'>$inner</main>", "2030-03-16")?
+}
+
+test "calendar cards use the heading and timestamp, not the action link" {
+    for label in ["내일", "Tomorrow", "morgen"] {
+        let page = on_day(CALENDAR_CARD.replace("내일", label), "2030-03-16")?
+        let event = page.events[0].clone()
+        assert event.title == "Reading response is due"
+        assert event.reference == Option.Some("assign:7")
+        assert event.course_id == Option.Some("42")
+        assert event.url == "$KLMS_BASE/mod/assign/view.php?id=7"
+        assert event.starts_at == Option.Some("2030-03-17T23:50:00+09:00")
+        assert page.complete
+        assert page.unparsed_times == 0
+        assert page.undated == 0
+    }
+}
+
+test "visible dates without timestamps are not silently undated" {
+    let fixture = CALENDAR_CARD.replace("&amp;time=1899989400", "")
+    let page = on_day(fixture, "2030-12-31")?
+    assert page.events[0].starts_at == Option.Some("2031-01-01T23:50:00+09:00")
+    let unknown = on_day(fixture.replace("내일", "unknown date"), "2030-12-31")?
+    assert unknown.unparsed_times == 1
+    assert unknown.undated == 0
+    let when = unknown.events[0].when_text ?? { assert false; return }
+    assert when.contains("unknown date")
+}
+
+test "ambiguous actions are skipped and missing regions fail" {
+    let ambiguous = wrapped("<div class='event' data-event-id='1'><div class='card-footer'><a href='/mod/assign/view.php?id=7'>Work</a><a href='/mod/assign/view.php?id=8'>Other</a></div></div>")?
+    assert !ambiguous.complete
+    assert ambiguous.skipped == 1
+    let today = klms.date.parse_day("2030-12-31") ?? { assert false; return }
+    let missing = try calendar(base_doc("<main>Maintenance</main>")?, today)
+    assert missing is .Err(_)
+    assert wrapped("")?.complete
+}
+
+test "unreadable and undated events are counted and empty chrome accepted" {
+    let cases: Vec<(str, u64, u64)> = [
+        ("<time datetime='invalid'></time>", 1, 0),
+        ("<time>sometime</time>", 1, 0),
+        ("", 0, 1),
+    ]
+    for c in cases {
+        let parsed = wrapped("<div class='event'><div class='card-footer'><a href='/mod/quiz/view.php?id=9'>Quiz</a></div>${c.0}</div>")?
+        assert parsed.unparsed_times == c.1
+        assert parsed.undated == c.2
+        assert parsed.missing_courses == 1
+    }
+    assert wrapped("<div class='event'>No detail link</div>")?.complete
+}
+
+test "distinct events that share a module url are preserved" {
+    let page = wrapped("<div class='event'><div class='card-footer'><a href='/mod/quiz/view.php?id=8'>Quiz opens</a></div><time datetime='2026-09-01T09:00:00+09:00'>open</time></div><div class='event'><div class='card-footer'><a href='/mod/quiz/view.php?id=8'>Quiz closes</a></div><time datetime='2026-09-02T18:00:00+09:00'>close</time></div>")?
+    assert page.events.len() == 2
+    assert page.complete
+}

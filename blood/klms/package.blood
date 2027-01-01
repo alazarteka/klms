@@ -1,0 +1,5 @@
+Package {
+    name: "klms"
+    caps: []
+    deps: [Dep { name: "html", source: .Blood, caps: [] }]
+}

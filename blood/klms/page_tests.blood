@@ -1,0 +1,94 @@
+namespace klms.parse
+
+priv const KLMS_BASE: str = "https://klms.kaist.ac.kr"
+
+priv fn doc(url: str, body: str) -> klms.Document fails { std.Malformed } {
+    klms.Document { url: std.url.parse(url)?, body: body.clone() }
+}
+
+priv fn base_doc(body: str) -> klms.Document fails { std.Malformed } { doc(KLMS_BASE, body)? }
+
+priv fn refusal<T>(r: Result<T, klms.Failure>) -> Option<klms.Code> {
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.code),
+    }
+}
+
+priv fn url_text(url: Option<std.url.Url>) -> Option<str> {
+    match url {
+        .Some(u) => .Some(u.text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn url_path(url: Option<std.url.Url>) -> Option<str> {
+    match url {
+        .Some(u) => .Some(u.path.clone()),
+        .None => .None,
+    }
+}
+
+test "resolved links accept only http and https" {
+    let base = std.url.parse("https://klms.kaist.ac.kr/course/view.php?id=7")?
+    let cases: Vec<(str, Option<str>)> = [
+        ("ftp://example.test/file", .None),
+        ("file:///tmp/file", .None),
+        ("javascript:alert(1)", .None),
+        ("data:text/plain,hello", .None),
+        ("mailto:ta@example.test", .None),
+        ("http://example.test/path", .Some("http://example.test/path")),
+        ("https://example.test/path", .Some("https://example.test/path")),
+        ("/mod/page/view.php?id=8", .Some("https://klms.kaist.ac.kr/mod/page/view.php?id=8")),
+        ("//example.test/path", .Some("https://example.test/path")),
+    ]
+    for c in cases {
+        assert url_text(klms.link.web(base, c.0)) == c.1
+        let dom = klms.Dom.read("<a href='${c.0}'>Link</a>")?
+        let anchor = dom.first(0, "a") ?? { assert false; return }
+        assert url_text(klms.page.href(dom, anchor, base)) == c.1
+    }
+}
+
+test "foreign links redact hierarchical secrets and drop unknown opaque schemes" {
+    let base = std.url.parse("https://klms.kaist.ac.kr/")?
+    let dom = klms.Dom.read(r#"<a href='ftp://student:synthetic-password@example.test/path?token=synthetic-token#secret'>FTP</a><a href='mailto:ta@example.test?subject=HW#top'>Mail</a><a href='tel:+82-42-000-0000'>Phone</a><a href='javascript:alert(1)'>Script</a><a href='data:text/plain,secret'>Data</a><a href='unknown:secret?token=synthetic-token'>Opaque</a>"#)?
+    let links = klms.page.links(dom, dom.all(0, "a"), base, 20)
+    assert links.len() == 3
+    assert links[0].url == "ftp://example.test/path?token=%5BREDACTED%5D"
+    assert links[1].url == "mailto:ta@example.test?subject=HW"
+    assert links[2].url == "tel:+82-42-000-0000"
+}
+
+priv fn first_row(headers: str, cells: str) -> klms.page.Row fails { klms.Failure } {
+    let dom = klms.Dom.read("<table><tr>$headers</tr><tr>$cells</tr></table>")?
+    let table = dom.first(0, "table") ?? fail klms.shape("test table missing")
+    let rows = klms.page.rows(dom, table)
+    rows[0].clone()
+}
+
+test "overlapping headers keep values and links in the same column" {
+    let base = std.url.parse(KLMS_BASE)?
+    let link = "<td><a href='/course'>Course</a></td>"
+
+    let exact = first_row("<th>Course name</th><th>Name</th>", "$link<td><a href='/assignment'>Work</a></td>")?
+    assert exact.value("name")? == Option.Some("Work")
+    assert url_path(exact.link("name", base)?) == Option.Some("/assignment")
+
+    let unlinked = first_row("<th>Assignment name</th><th>Course</th>", "<td>Work</td>$link")?
+    assert unlinked.value("name")? == Option.Some("Work")
+    assert url_path(unlinked.link("name", base)?) == Option<str>.None
+
+    for headers in ["<th>Name</th><th>Name</th>", "<th>Assignment name</th><th>Course name</th>"] {
+        let row = first_row(headers, "<td>Work</td>$link")?
+        assert refusal(try row.value("name")) == Option.Some(klms.Code.UpstreamShapeChanged)
+        assert refusal(try row.link("name", base)) == Option.Some(klms.Code.UpstreamShapeChanged)
+    }
+}
+
+test "text and links inside template and noscript are never read" {
+    let base = std.url.parse(KLMS_BASE)?
+    let dom = klms.Dom.read("<main>Shown<template><a href='/a'>T</a> inert</template><noscript><a href='/b'>N</a> off</noscript></main>")?
+    assert klms.page.content_text(dom) == "Shown"
+    assert klms.page.links(dom, dom.all(0, "a"), base, 20).is_empty()
+}

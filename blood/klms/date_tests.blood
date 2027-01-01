@@ -1,0 +1,58 @@
+namespace klms.date
+
+test "every supported spelling becomes Seoul time" {
+    let cases: Vec<(str, str)> = [
+        ("2030년 3월 17일(일요일) 오후 11:50", "2030-03-17T23:50:00+09:00"),
+        ("2030년 3월 17일 오전 12:05", "2030-03-17T00:05:00+09:00"),
+        ("2030년 3월 17일 오후 12:05", "2030-03-17T12:05:00+09:00"),
+        ("2030년 3월 17일 23:50", "2030-03-17T23:50:00+09:00"),
+        ("Tuesday, 17 March 2026, 11:59 PM", "2026-03-17T23:59:00+09:00"),
+        ("1 January 2026, 12:05 AM", "2026-01-01T00:05:00+09:00"),
+        ("2026-09-01", "2026-09-01T00:00:00+09:00"),
+        ("2026-09-01 16:30:00", "2026-09-01T16:30:00+09:00"),
+        ("2026-09-01 16:30:00Z", "2026-09-02T01:30:00+09:00"),
+        ("2026-09-01T16:30", "2026-09-01T16:30:00+09:00"),
+        ("2026-09-01T16:00:00Z", "2026-09-02T01:00:00+09:00"),
+        ("2026-09-01T23:30:00-05:00", "2026-09-02T13:30:00+09:00"),
+    ]
+    for c in cases {
+        assert normalize(c.0) == Option.Some(c.1.clone())
+    }
+}
+
+test "anything else is refused, not guessed" {
+    let cases: Vec<str> = [
+        "2030년 2월 29일 오후 11:50",
+        "2030년 3월 17일 오후 0:05",
+        "2030년 3월 17일 24:00",
+        "2030년 3월 17일 23:60",
+        "2030년 3월 17일 23:50 trailing",
+        "2026-09-01 garbage",
+        "2026-09-01extra",
+        "2026-00-01",
+        "2026-02-29",
+        "2026-02-30T12:00:00+09:00",
+        "2026-09-01extraT12:00",
+        "2026-09-01T12:00:00.garbage",
+        "2026-09-01T12:00:00+09:-1",
+        "", "년월일", "2026-09-01T", "2026-09-01T12:00:00+0900", "99999년 1월 1일 12:00",
+    ]
+    for c in cases { assert normalize(c) == Option.None }
+}
+
+test "relative labels use the given Seoul day" {
+    let last = parse_day("2030-12-31") ?? { assert false; return }
+    let first = parse_day("2031-01-01") ?? { assert false; return }
+    assert calendar_datetime("내일 , 23:50", last) == Option.Some("2031-01-01T23:50:00+09:00")
+    assert calendar_datetime("오늘, 오전 12:05", first) == Option.Some("2031-01-01T00:05:00+09:00")
+    assert calendar_datetime("Yesterday, 11:50 PM", first) == Option.Some("2030-12-31T23:50:00+09:00")
+    assert calendar_datetime("Tomorrow, 23:50", first) == Option.Some("2031-01-02T23:50:00+09:00")
+    assert calendar_datetime("someday, 23:50", last) == Option.None
+}
+
+test "timestamps before and after the epoch, and absurd ones" {
+    assert epoch_to_seoul(1_767_225_600) == Option.Some("2026-01-01T09:00:00+09:00")
+    assert epoch_to_seoul(-32_401) == Option.Some("1969-12-31T23:59:59+09:00")
+    assert epoch_to_seoul(9_223_372_036_854_775_807) == Option.None
+    assert parse_day("2026-02-29") is .None
+}

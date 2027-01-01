@@ -1,0 +1,136 @@
+/// Small text helpers shared by the page parsers.
+namespace klms.text
+
+/// Collapses every run of Unicode whitespace to one space and trims both ends.
+pub fn squash(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    squash_into(mut out, s)
+    out
+}
+
+/// Appends the words of `s` to `out`, each separated from what came before by one space.
+pub fn squash_into(mut out: str, s: str) {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = std.text.decode_char(s, i)
+        if std.text.is_whitespace(c.c) {
+            push_word(mut out, s[start..i])
+            start = i + c.len
+        }
+        i += c.len
+    }
+    push_word(mut out, s[start..])
+}
+
+priv fn push_word(mut out: str, word: str) {
+    if word.is_empty() { return }
+    if !out.is_empty() { out.push(" ") }
+    out.push(word)
+}
+
+pub fn words(s: str) -> Vec<str> {
+    let flat = squash(s)
+    if flat.is_empty() { return [] }
+    flat.split(" ")
+}
+
+/// Trims Unicode whitespace.
+pub fn trim(s: str) -> str {
+    let from: u64 = s.len()
+    let to: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = std.text.decode_char(s, i)
+        if !std.text.is_whitespace(c.c) {
+            if from > i { from = i }
+            to = i + c.len
+        }
+        i += c.len
+    }
+    if from >= to { return "" }
+    s[from..to].clone()
+}
+
+pub fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s) {
+        if !std.text.is_ascii_digit(b) { return false }
+    }
+    true
+}
+
+/// Text before and after the first `mark`.
+pub fn cut(s: str, mark: str) -> Option<(str, str)> {
+    let at = (try s.find(mark)).ok() ?? { return .None }
+    .Some((s[..at].clone(), s[at + mark.len()..].clone()))
+}
+
+/// Text before and after the last `mark`.
+pub fn rcut(s: str, mark: str) -> Option<(str, str)> {
+    let at = (try std.text.rfind(s, mark)).ok() ?? { return .None }
+    .Some((s[..at].clone(), s[at + mark.len()..].clone()))
+}
+
+/// `s` without `prefix`, when it has it.
+pub fn after(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..].clone()) } else { .None }
+}
+
+pub fn before(s: str, suffix: str) -> Option<str> {
+    if s.ends_with(suffix) { .Some(s[..s.len() - suffix.len()].clone()) } else { .None }
+}
+
+pub fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+pub fn same(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+
+pub fn number(s: str) -> Option<u64> {
+    if !all_digits(s) { return .None }
+    let n: Option<u64> = try std.num.parse_u64(s)
+    n
+}
+
+/// `s` in double quotes, with the characters a terminal message must not carry raw escaped.
+pub fn quoted(s: str) -> str {
+    let out = "\""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = std.text.decode_char(s, i)
+        let code: u32 = c.c
+        match code {
+            '"' => out.push("\\\""),
+            '\\' => out.push("\\\\"),
+            '\n' => out.push("\\n"),
+            '\r' => out.push("\\r"),
+            '\t' => out.push("\\t"),
+            _ if code < 32 || code == 127 => {
+                let hex = std.text.Builder.new()
+                hex.push_hex(code.to_u64(), 1, .Lower)
+                out.push("\\u{${hex.to_str()}}")
+            },
+            _ => out.push(s[i..i + c.len]),
+        }
+        i += c.len
+    }
+    out.push("\"")
+    out
+}
+
+priv fn strip_zeros(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == '0' { i += 1 }
+    s[i..].clone()
+}
+
+/// Whether two all-digit strings are the same number.
+pub fn same_number(a: str, b: str) -> bool {
+    all_digits(a) && all_digits(b) && strip_zeros(a) == strip_zeros(b)
+}
+
+pub fn among(s: str, list: [str]) -> bool {
+    for x in list {
+        if x == s { return true }
+    }
+    false
+}

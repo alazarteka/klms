@@ -1,0 +1,130 @@
+/// Parsers for the assignment and quiz indexes, grades and attendance.
+namespace klms.parse
+
+/// One row of an index table, before it becomes an assignment or a quiz.
+priv struct IndexRow {
+    row: klms.page.Row
+    id: str
+    title: str
+    url: str
+    when: Option<str>
+}
+
+pub fn assignments(page: klms.Document, course: klms.Course) -> Vec<klms.Assignment> fails { klms.Failure } {
+    let out: Vec<klms.Assignment> = []
+    let empty = [
+        "there are no assignments", "no assignments found",
+        "과제가 없습니다", "이 강좌에는 과제물들이(가) 없습니다",
+    ]
+    for r in index_rows(page, "assignment", "due date", empty)? {
+        out.push(klms.Assignment {
+            id: r.id.clone(),
+            reference: "assign:${r.id}",
+            course_id: course.id.clone(),
+            course_ref: course.reference.clone(),
+            week: row_week(r.row)?,
+            title: r.title.clone(),
+            due_at: as_time(r.when),
+            due_text: r.when.clone(),
+            submission_status: r.row.value("submit")?,
+            url: r.url.clone(),
+        })
+    }
+    out
+}
+
+pub fn quizzes(page: klms.Document, course: klms.Course) -> Vec<klms.Quiz> fails { klms.Failure } {
+    let out: Vec<klms.Quiz> = []
+    let empty = ["there are no quizzes", "no quizzes found", "퀴즈가 없습니다", "이 강좌에는 퀴즈이(가) 없습니다"]
+    for r in index_rows(page, "quiz", "quiz closes", empty)? {
+        out.push(klms.Quiz {
+            id: r.id.clone(),
+            reference: "quiz:${r.id}",
+            course_id: course.id.clone(),
+            course_ref: course.reference.clone(),
+            week: row_week(r.row)?,
+            title: r.title.clone(),
+            closes_at: as_time(r.when),
+            closes_text: r.when.clone(),
+            grade: r.row.value("grade")?,
+            url: r.url.clone(),
+        })
+    }
+    out
+}
+
+priv fn row_week(row: klms.page.Row) -> Option<u64> fails { klms.Failure } {
+    match row.value("week")? {
+        .Some(label) => klms.page.week(label),
+        .None => .None,
+    }
+}
+
+priv fn as_time(label: Option<str>) -> Option<str> {
+    match label {
+        .Some(text) => klms.date.moodle_datetime(text),
+        .None => .None,
+    }
+}
+
+/// The rows of an index table with week, name and `date` columns. A page without one is empty
+/// only when it says so; otherwise its layout has changed.
+priv fn index_rows(page: klms.Document, kind: str, date: str, empty: [str]) -> Vec<IndexRow> fails { klms.Failure } {
+    let dom = klms.Dom.read(page.body)?
+    let out: Vec<IndexRow> = []
+    let found = klms.page.table(dom) { headers =>
+        ["week", "name", date.clone()].all { want => headers.any { h => h.contains(want) } }
+    }
+    let .Some(table) = found else {
+        let text = klms.text.lower(klms.page.content_text(dom))
+        for phrase in empty {
+            if text.contains(phrase) { return out }
+        }
+        fail klms.shape("$kind index contained no recognizable $kind table")
+    }
+    for row in klms.page.rows(dom, table) {
+        let title = row.value("name")?
+        let .Some(url) = row.link("name", page.url)? else {
+            if title is .Some(_) { fail klms.shape("$kind row contained no recognizable detail link") }
+            continue
+        }
+        let id = klms.link.id(url, ["id"]) ?? fail klms.shape("$kind detail link contained no numeric module id")
+        let when = row.value(date)?
+        out.push(IndexRow { row: row.clone(), id, title: title ?? "Untitled $kind", url: klms.link.display(url), when })
+    }
+    out
+}
+
+pub fn grades(page: klms.Document, course: str) -> klms.Report fails { klms.Failure } {
+    // Percentage and contribution are optional Moodle columns, so this asks for the grade-item
+    // column and any one other column of a grade report.
+    report(page, course) { headers =>
+        headers.any { h => h.contains("grade item") } && headers.any { h =>
+            !h.contains("grade item")
+                && ["grade", "range", "feedback", "percentage", "contribution"].any { r => h.contains(r) }
+        }
+    }?
+}
+
+pub fn attendance(page: klms.Document, course: str) -> klms.Report fails { klms.Failure } {
+    report(page, course) { headers =>
+        let hits: u64 = 0
+        for want in ["date", "attended", "absent"] {
+            if headers.any({ h => h.contains(want) }) { hits += 1 }
+        }
+        hits >= 2
+    }?
+}
+
+priv fn report(page: klms.Document, course: str, ok: Vec<str> -> bool) -> klms.Report fails { klms.Failure } {
+    let dom = klms.Dom.read(page.body)?
+    let table = klms.page.table(dom, ok) ?? fail klms.shape("could not find the expected report table")
+    let rows = [klms.page.cells(dom, tr) for tr in dom.all(table, "tr")]
+    let headers = rows[0].clone()
+    let data: Vec<Vec<str>> = []
+    for i in 1..rows.len() {
+        // Long reports repeat their column titles.
+        if !rows[i].is_empty() && rows[i] != headers { data.push(rows[i].clone()) }
+    }
+    klms.Report { course_id: course.clone(), headers, rows: data }
+}

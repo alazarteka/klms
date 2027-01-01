@@ -1,0 +1,51 @@
+namespace klms
+
+priv fn texts(dom: Dom, css: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in dom.all(0, css) { out.push(dom.text(id)) }
+    out
+}
+
+test "selectors combine the way the parsers need" {
+    let dom = Dom.read("""
+        <body id="page-x" class="a path-mod-assign">
+        <div class="box wide"><p>one</p><p><b>two</b></p></div>
+        <div class="box"><span><p data-id="7" title='Next page'>three</p></span></div>
+        <script>var x = "<p>no</p>"</script><script src="a.js"></script>
+        <table><tr><td>k</td><th>v</th></tr></table></body>
+    """)?
+    assert texts(dom, ".box > p") == ["one", "two"]
+    assert texts(dom, ".box p") == ["one", "two", "three"]
+    assert texts(dom, "div.box.wide p:first-child, [data-id='7']") == ["one", "three"]
+    assert texts(dom, "p[title*=Next][data-id]") == ["three"]
+    assert texts(dom, "td, th") == ["k", "v"]
+    assert dom.all(0, "script:not([src])").len() == 1
+    assert dom.any("body#page-x.a") && dom.any("#page-x .box") && !dom.any("p > .box")
+}
+
+test "matching may use elements above the root, and never returns the root" {
+    let dom = Dom.read("<div class=a><div class=b><i>x</i></div></div>")?
+    let b = dom.first(0, ".b") ?? { assert false; return }
+    assert dom.all(b, ".a i").len() == 1
+    assert dom.all(b, ".b").len() == 0
+}
+
+test "text keeps separate pieces apart and leaves out what a page hides" {
+    let dom = Dom.read("""
+        <p>Week<b>1</b>&nbsp; a<br>b <template>t</template><noscript><i>n</i></noscript>
+        <span hidden>h</span><span aria-hidden=true>g</span><script>s</script></p>
+    """)?
+    let p = dom.first(0, "p") ?? { assert false; return }
+    assert dom.text(p) == "Week 1 a b h g s"
+    assert dom.visible_text(p) == "Week 1 a b"
+    assert !dom.any("i")
+}
+
+test "every selector the parsers use is well formed" {
+    let dom = Dom.read("<p></p>")?
+    for css in ["a[rel=next]", ".pagination .next a", "a[data-page-number][aria-label*=Next]",
+        "a[href*='course/view.php']", ".description > .row:first-child, [data-region=event-date]",
+        "[class*=professor] a", "script:not([src])", "[onclick*='downloadFile']"] {
+        assert dom.all(0, css).is_empty()
+    }
+}

@@ -1,0 +1,5 @@
+/// The KISA SEED block cipher (RFC 4269), in the one mode KAIST sign-in uses.
+Package {
+    name: "seed"
+    caps: []
+}

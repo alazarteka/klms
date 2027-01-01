@@ -1,0 +1,120 @@
+namespace klms.parse
+
+priv fn course_42() -> klms.Course {
+    klms.Course {
+        id: "42",
+        reference: "course:42",
+        title: "Course 42",
+        code: .None,
+        term: .None,
+        url: "$KLMS_BASE/course/view.php?id=42",
+    }
+}
+
+test "historical terms come from shortnames and unknown ones stay unknown" {
+    let site = klms.Site.parse(KLMS_BASE)?
+    let data = std.json.Value.parse(r#"{"courses": [
+        {"id":42,"fullname":"Compilers","shortname":"CS350_2024_3","courseimage":"/2026/fall/image.png"},
+        {"id":43,"fullname":"Summer","shortname":"CS350_2024_2"},
+        {"id":44,"fullname":"Unknown","shortname":"training_2024_20"},
+        {"id":45,"fullname":"Unknown","courseimage":"/2024/1/image.png"}
+    ],"nextoffset":4}"#)?
+    let (rows, next) = enrolled(data, site)?
+    assert next == 4
+    assert rows[0].term == Option.Some("2024-3")
+    assert rows[1].term == Option.Some("2024-2")
+    assert rows[2].term is .None && rows[3].term is .None
+    assert rows[0].reference == "course:42"
+    match try enrolled(std.json.Value.parse(r#"{"courses":[]}"#)?, site) {
+        .Ok(_) => { assert false },
+        .Err(e) => { assert e.message == "enrolled courses response has no numeric nextoffset" },
+    }
+    match try enrolled(std.json.Value.parse(r#"{"courses":[{"id":"oops"}],"nextoffset":1}"#)?, site) {
+        .Ok(_) => { assert false },
+        .Err(e) => { assert e.message == "enrolled course has no positive numeric id" },
+    }
+}
+
+test "the dashboard deduplicates courses and filters training cards" {
+    let model = dashboard(base_doc(r#"<select name="year"><option selected>2026</option></select>
+          <select name="semester"><option selected>Fall</option></select>
+          <a href="/course/view.php?id=42">Compilers(CS.420_2026_2)</a>
+          <a href="/course/view.php?id=42">duplicate</a>
+          <a href="/course/view.php?id=1">Exam Bank</a>"#)?)?
+    assert model.course_count == 1
+    assert model.term == Option.Some("2026 Fall")
+    assert model.courses[0].code == Option.Some("CS.420_2026_2")
+    let second = dashboard(base_doc(r#"<a href="/course/view.php?id=1">Exam Bank</a>
+          <a href="/course/view.php?id=2">Machine Learning</a>"#)?)?
+    assert second.course_count == 1
+    assert second.courses[0].id == "2"
+}
+
+test "an untitled icon link before a titled course link does not drop the course" {
+    let model = dashboard(base_doc(r#"<a href="/course/view.php?id=42"><img alt=""></a>
+          <a href="/course/view.php?id=42">Compilers</a>"#)?)?
+    assert model.course_count == 1
+    assert model.courses[0].title == "Compilers"
+}
+
+test "activities carry sections, external links and download handlers" {
+    let rows = activities(base_doc(r#"<body id="page-course-view-topics" class="course-42"><main class="course-content"><li class="section"><h3>Week 3</h3><ul>
+          <li class="activity modtype_quiz" id="module-7"><a class="aalink" href="/mod/quiz/view.php?id=7"><span class="instancename">Quiz</span></a></li>
+          <li class="activity modtype_lti" id="module-8"><a href="https://tools.example/launch"><span class="instancename">Lab</span></a></li>
+          </ul></li>"#)?)?
+    // The Rust test asked for week 3 only; here the caller filters.
+    rows.retain({ row => row.week == Option.Some(3) })
+    assert rows.len() == 2
+    assert !rows[0].external
+    assert rows[1].external
+    let files = activities(base_doc(r#"<body id="page-course-view-topics" class="course-42"><main class="course-content"><li class="activity modtype_resource" id="module-9">
+          <div class="aalink" onclick="M.course.format.downloadFile('https://klms.kaist.ac.kr/pluginfile.php/123/notes.pdf', 'notes.pdf')">
+          <span class="instancename">Notes File</span></div></li>"#)?)?
+    assert files[0].url == Option.Some("https://klms.kaist.ac.kr/pluginfile.php/123/notes.pdf")
+}
+
+test "the live course header gives the title, code and professor" {
+    let page = base_doc(r#"<body id="page-course-view-kaistweeks" class="course-42"><a class="h1 mr-auto" href="/course/view.php?id=42">Programming Language(CS.30200_2026_3)</a>
+          <div class="d-flex courseinfo"><div class="border-left py-2">Professors
+          <div><a class="dropdown-toggle text-primary">Synthetic Instructor</a></div></div></div>"#)?
+    let detail = course_detail(page, course_42())?
+    assert detail.course.title == "Programming Language"
+    assert detail.course.code == Option.Some("CS.30200_2026_3")
+    assert detail.professors == ["Synthetic Instructor"]
+}
+
+test "empty activity pages require a recognizable container" {
+    let maintenance = try activities(base_doc("<html><body>maintenance</body></html>")?)
+    assert maintenance is .Err(_)
+    let empty = try activities(base_doc("<body id='page-course-view-topics' class='course-42'><main class='course-content'></main>")?)
+    assert empty is .Ok(_)
+}
+
+test "course completeness ignores off-origin links and extra parameters on parsed activities" {
+    let rows = activities(base_doc(r##"<body id="page-course-view-topics" class="course-42"><main class="course-content"><li class="section"><h3>Week 3</h3>
+          <div class="summary"><a href="https://other-moodle.example/mod/page/view.php?id=99">Elsewhere</a>
+          <a href="/mod/quiz/view.php?id=7&amp;forceview=1#top">Take the quiz</a></div><ul>
+          <li class="activity modtype_quiz" id="module-7"><a class="aalink" href="/mod/quiz/view.php?id=7"><span class="instancename">Quiz</span></a></li>
+          </ul></li>"##)?)?
+    assert rows.len() == 1
+    assert rows[0].id == Option.Some("7")
+}
+
+test "course completeness fails for unknown same-origin module ids" {
+    let page = base_doc(r#"<body id="page-course-view-topics" class="course-42"><main class="course-content"><li class="section"><h3>Week 3</h3>
+          <div class="summary"><a href="/mod/page/view.php?id=99&amp;forceview=1">Unparsed</a></div><ul>
+          <li class="activity modtype_quiz" id="module-7"><a class="aalink" href="/mod/quiz/view.php?id=7"><span class="instancename">Quiz</span></a></li>
+          </ul></li>"#)?
+    assert refusal(try activities(page)) == Option.Some(klms.Code.UpstreamShapeChanged)
+}
+
+test "the all weeks choice is recognized for this course only" {
+    let picker = r#"<div class="week-slider"><a href="javascript:M.course.format.dayselect(0,42,0)">All</a>
+          <a href="javascript:M.course.format.dayselect(6,42,0)">week 6</a></div>"#
+    let single_week = r#"<a href="javascript:M.course.format.dayselect(6,42,0)">week 6</a>"#
+    let bare = "<body id='page-course-view-topics' class='course-42'><main class='course-content'></main>"
+    assert has_all_weeks(base_doc(picker)?, "42")?
+    assert !has_all_weeks(base_doc(picker)?, "4")?
+    assert !has_all_weeks(base_doc(single_week)?, "42")?
+    assert !has_all_weeks(base_doc(bare)?, "42")?
+}

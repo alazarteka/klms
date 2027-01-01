@@ -1,0 +1,208 @@
+/// KLMS shows times in Korea's zone, in English or Korean. Everything here turns one of those
+/// spellings into `YYYY-MM-DDTHH:MM:SS+09:00`, or `.None` when it is not one of them.
+namespace klms.date
+
+priv const SEOUL_SECONDS: i64 = 32400
+priv const DAY_SECONDS: i64 = 86400
+priv const MONTHS: [str; 12] = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+
+@derive(Copy)
+priv struct Clock {
+    hour: u64
+    minute: u64
+    second: u64
+}
+
+priv fn pad2(mut out: str, n: u64) {
+    if n < 10 { out.push("0") }
+    out.push_u64(n)
+}
+
+priv fn seoul(day: std.time.Date, at: Clock) -> str {
+    let out = std.time.format_date(day)
+    out.push("T")
+    pad2(mut out, at.hour)
+    out.push(":")
+    pad2(mut out, at.minute)
+    out.push(":")
+    pad2(mut out, at.second)
+    out.push("+09:00")
+    out
+}
+
+priv fn civil(year: u64, month: u64, day: u64) -> Option<std.time.Date> {
+    if year > 9999 || month == 0 || month > 12 || day == 0 || day > 31 { return .None }
+    let m = std.time.Month.check(month.to_u8())?
+    let d = std.time.Day.check(day.to_u8())?
+    (try std.time.date(year.to_i32(), m, d)).ok()
+}
+
+/// `YYYY-MM-DD` that names a real day.
+pub fn parse_day(s: str) -> Option<std.time.Date> {
+    let parts = s.split("-")
+    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 { return .None }
+    civil(klms.text.number(parts[0])?, klms.text.number(parts[1])?, klms.text.number(parts[2])?)
+}
+
+/// `Day, 3 March 2026, 11:59 PM` (the weekday is optional), or the Korean form.
+pub fn moodle_datetime(s: str) -> Option<str> {
+    if korean_datetime(s) is .Some(found) { return .Some(found) }
+    let parts = s.split(",")
+    if parts.len() != 2 && parts.len() != 3 { return .None }
+    let day = klms.text.words(parts[parts.len() - 2])
+    let time = klms.text.words(parts[parts.len() - 1])
+    if day.len() != 3 || time.len() != 2 { return .None }
+    let month = month_number(day[1])?
+    let on = civil(klms.text.number(day[2])?, month, klms.text.number(day[0])?)?
+    let pm = afternoon(time[1])?
+    let (hour, minute) = klms.text.cut(time[0], ":")?
+    let h = klms.text.number(hour)?
+    let m = klms.text.number(minute)?
+    if h == 0 || h > 12 || m > 59 { return .None }
+    .Some(seoul(on, Clock { hour: h % 12 + (if pm { 12 } else { 0 }), minute: m, second: 0 }))
+}
+
+priv fn month_number(name: str) -> Option<u64> {
+    for i in 0..MONTHS.len() {
+        if klms.text.same(MONTHS[i], name) { return .Some(i + 1) }
+    }
+    .None
+}
+
+priv fn afternoon(mark: str) -> Option<bool> {
+    if klms.text.same(mark, "PM") { return .Some(true) }
+    if klms.text.same(mark, "AM") { return .Some(false) }
+    .None
+}
+
+/// `2026년 3월 3일 (화) 오후 11:59`
+priv fn korean_datetime(s: str) -> Option<str> {
+    let (year, after_year) = klms.text.cut(klms.text.trim(s), "년")?
+    let (month, after_month) = klms.text.cut(after_year, "월")?
+    let (day, tail) = klms.text.cut(after_month, "일")?
+    let y = klms.text.number(klms.text.trim(year))?
+    if y == 0 { return .None }
+    let on = civil(y, klms.text.number(klms.text.trim(month))?, klms.text.number(klms.text.trim(day))?)?
+    let clock = klms.text.trim(tail)
+    if clock.starts_with("(") {
+        clock = klms.text.cut(clock, ")")?.1
+    }
+    .Some(seoul(on, localized_clock(clock)?))
+}
+
+/// Calendar labels relative to `today` (a Seoul date), such as `Tomorrow, 11:59 PM`.
+pub fn calendar_datetime(s: str, today: std.time.Date) -> Option<str> {
+    if normalize(s) is .Some(found) { return .Some(found) }
+    let (day, clock) = klms.text.cut(klms.text.trim(s), ",")?
+    let offset: i64 = match klms.text.lower(klms.text.trim(day)) {
+        "오늘" | "today" => 0,
+        "내일" | "tomorrow" => 1,
+        "어제" | "yesterday" => -1,
+        _ => { return .None }
+    }
+    .Some(seoul(std.time.add_days(today, offset), localized_clock(clock)?))
+}
+
+/// `오전|오후 H:MM[:SS]`, `H:MM[:SS] AM|PM`, or a 24-hour clock.
+priv fn localized_clock(s: str) -> Option<Clock> {
+    let text = klms.text.trim(s)
+    if klms.text.after(text, "오전") is .Some(rest) { return twelve_hour(rest, false) }
+    if klms.text.after(text, "오후") is .Some(rest) { return twelve_hour(rest, true) }
+    if klms.text.rcut(text, " ") is .Some(parts) {
+        return twelve_hour(parts.0, afternoon(parts.1)?)
+    }
+    let at = digits_clock(text)?
+    if at.hour > 23 { return .None }
+    .Some(at)
+}
+
+priv fn twelve_hour(s: str, pm: bool) -> Option<Clock> {
+    let at = digits_clock(s)?
+    if at.hour == 0 || at.hour > 12 { return .None }
+    .Some(Clock { hour: at.hour % 12 + (if pm { 12 } else { 0 }), ..at })
+}
+
+priv fn digits_clock(s: str) -> Option<Clock> {
+    let parts = klms.text.trim(s).split(":")
+    if parts.len() != 2 && parts.len() != 3 { return .None }
+    let hour = klms.text.number(parts[0])?
+    let minute = klms.text.number(parts[1])?
+    let second: u64 = if parts.len() == 3 { klms.text.number(parts[2])? } else { 0 }
+    if minute > 59 || second > 59 { return .None }
+    .Some(Clock { hour, minute, second })
+}
+
+/// Any spelling that names a full date: ISO 8601 (with or without a zone), a bare
+/// `YYYY-MM-DD[ H:MM]`, or Moodle's English and Korean forms.
+pub fn normalize(s: str) -> Option<str> {
+    let text = klms.text.trim(s)
+    if text.len() >= 10 && text.is_char_boundary(10) {
+        if parse_day(text[..10]) is .Some(day) {
+            if text.len() == 10 { return .Some(seoul(day, Clock { hour: 0, minute: 0, second: 0 })) }
+            let sep = text.byte(10)
+            if sep == 'T' || sep == ' ' { return iso_to_seoul(day, text[11..]) }
+        }
+    }
+    moodle_datetime(text)
+}
+
+priv fn iso_to_seoul(day: std.time.Date, time: str) -> Option<str> {
+    let clock = time.clone()
+    let offset = SEOUL_SECONDS
+    if klms.text.before(time, "Z") is .Some(utc) {
+        clock = utc
+        offset = 0
+    } else {
+        let at: u64 = 1
+        while at < time.len() {
+            if time.byte(at) == '+' || time.byte(at) == '-' { break }
+            at += 1
+        }
+        if at < time.len() {
+            clock = time[..at].clone()
+            offset = zone_seconds(time[at..])?
+        }
+    }
+    if klms.text.rcut(clock, ".") is .Some(parts) {
+        if !klms.text.all_digits(parts.1) || parts.0.split(":").len() != 3 { return .None }
+        clock = parts.0.clone()
+    }
+    if clock.is_empty() || !std.text.is_ascii_digit(clock.byte(0)) || clock.contains(" ") { return .None }
+    let at = localized_clock(clock)?
+    let seconds = (at.hour * 3600 + at.minute * 60 + at.second).to_i64()
+    epoch_to_seoul(std.time.days_from_civil(day) * DAY_SECONDS + seconds - offset)
+}
+
+/// `+09:00` or `-05:30`
+priv fn zone_seconds(s: str) -> Option<i64> {
+    let size = s[1..].clone()
+    let parts = size.split(":")
+    if parts.len() != 2 || parts[0].len() != 2 || parts[1].len() != 2 { return .None }
+    let hours = klms.text.number(parts[0])?
+    let minutes = klms.text.number(parts[1])?
+    if hours > 23 || minutes > 59 { return .None }
+    let total = (hours * 3600 + minutes * 60).to_i64()
+    .Some(if s.starts_with("-") { 0 - total } else { total })
+}
+
+pub fn epoch_to_seoul(timestamp: i64) -> Option<str> {
+    // Beyond year 9999 (or before year 0) this is a broken timestamp, not a date.
+    if timestamp > 253_402_268_399 || timestamp < -62_167_219_200 { return .None }
+    let seconds = timestamp + SEOUL_SECONDS
+    let days = floor_div(seconds, DAY_SECONDS)
+    let rest = (seconds - days * DAY_SECONDS).to_u64()
+    .Some(seoul(std.time.civil_from_days(days), Clock { hour: rest / 3600, minute: rest % 3600 / 60, second: rest % 60 }))
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// Today's date in Korea.
+pub fn seoul_today() -> std.time.Date needs { std.sys.Clock } {
+    std.time.civil_from_days(floor_div(std.time.wall_ns() / 1_000_000_000 + SEOUL_SECONDS, DAY_SECONDS))
+}

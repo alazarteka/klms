@@ -1,0 +1,209 @@
+/// Everything a front end or an extension can ask for. Each function says in `needs` which kind of
+/// access it uses, so an extension that is handed only `Listing` cannot open coursework.
+namespace klms
+
+/// The courses on the dashboard, and what is coming up.
+pub fn dashboard() -> Dashboard needs { Listing } fails { Failure } {
+    parse.dashboard(Listing.list(.Dashboard)?)?
+}
+
+/// Which courses to list.
+@derive(Eq, Show)
+pub enum Courses {
+    /// Those on the dashboard.
+    Current
+    /// Every course ever enrolled in.
+    Ever
+    /// One term, as `2026-1` for spring.
+    Term { name: str }
+}
+
+pub fn courses(which: Courses) -> Rows<Course> needs { Listing } fails { Failure } {
+    if which is .Current { return Rows.all(move dashboard()?.courses) }
+    let found = Listing.enrolled()?
+    let .Term { name } = which else { return Rows.all(move found) }
+    let out: Vec<Course> = []
+    let unknown: u64 = 0
+    for course in found {
+        if course.term == Option.Some(name.clone()) { out.push(course.clone()) }
+        if course.term is .None { unknown += 1 }
+    }
+    let rows = Rows.all(move out)
+    if unknown > 0 {
+        rows.warnings.push("$unknown course(s) were excluded because their term is unknown; use --all to see them")
+    }
+    rows
+}
+
+/// Courses whose id, title or code matches `query`, exact matches first.
+pub fn matching(courses: Vec<Course>, query: str) -> Vec<Course> {
+    let exact: Vec<Course> = []
+    let partial: Vec<Course> = []
+    let needle = klms.text.lower(query)
+    for c in courses {
+        let code = c.code ?? ""
+        if c.id == query || is_exact(c, query) {
+            exact.push(c.clone())
+        } else if klms.text.lower(c.title).contains(needle) || klms.text.lower(code).contains(needle) {
+            partial.push(c.clone())
+        }
+    }
+    for c in partial { exact.push(c.clone()) }
+    exact
+}
+
+priv fn is_exact(c: Course, query: str) -> bool {
+    if klms.text.same(c.title, query) { return true }
+    if c.code is .Some(code) { klms.text.same(code, query) } else { false }
+}
+
+/// The one course `query` names: an id, `course:<id>`, an exact title or code, or a fragment that
+/// only one dashboard course has.
+pub fn find_course(query: str) -> Course needs { Listing } fails { Failure } {
+    let id = query.clone()
+    if query.starts_with("course:") {
+        if Ref.parse(query)? is .Course { id: named } { id = named }
+    }
+    if klms.text.all_digits(id) {
+        return Course {
+            id: id.clone(),
+            reference: "course:$id",
+            title: "Course $id",
+            code: .None,
+            term: .None,
+            url: Listing.site().at("/course/view.php?id=$id"),
+        }
+    }
+    let found = matching(dashboard()?.courses, query)
+    let exact: Vec<Course> = []
+    for c in found {
+        if is_exact(c, query) { exact.push(c.clone()) }
+    }
+    if exact.len() == 1 { return exact[0].clone() }
+    if found.len() == 1 { return found[0].clone() }
+    if found.is_empty() {
+        fail Failure.new(.NotFound, "no dashboard course matches ${klms.text.quoted(query)}")
+    }
+    let names: Vec<str> = []
+    for i in 0..std.num.min(found.len(), 5) {
+        names.push("${found[i].code ?? found[i].reference} (${found[i].title})")
+    }
+    fail usage("course query ${klms.text.quoted(query)} is ambiguous: ${std.text.join(names, ", ")}; use an exact code or course reference")
+}
+
+pub fn course_detail(course: Course) -> CourseDetail needs { Listing } fails { Failure } {
+    parse.course_detail(Listing.list(.Course { id: course.id.clone() })?, course.clone())?
+}
+
+/// Everything in a course. When KLMS shows only the current weeks, the earlier ones are read too.
+pub fn activities(course: Course) -> Vec<Activity> needs { Listing } fails { Failure } {
+    let first = Listing.list(.Course { id: course.id.clone() })?
+    let out = parse.activities(first)?
+    if !parse.has_all_weeks(first, course.id)? { return out }
+    let seen: std.Set<str> = std.Set.new()
+    for row in out { seen.insert(activity_key(row)) }
+    for row in parse.activities(Listing.list(.AllWeeks { course: course.id.clone() })?)? {
+        let key = activity_key(row)
+        if seen.contains(key) { continue }
+        seen.insert(key)
+        out.push(row.clone())
+    }
+    out
+}
+
+priv fn activity_key(row: Activity) -> str {
+    (row.id.clone() ?? row.url.clone() ?? row.title.clone()).clone()
+}
+
+pub fn assignments(course: Course) -> Vec<Assignment> needs { Listing } fails { Failure } {
+    parse.assignments(Listing.list(.Assignments { course: course.id.clone() })?, course)?
+}
+
+pub fn quizzes(course: Course) -> Vec<Quiz> needs { Listing } fails { Failure } {
+    parse.quizzes(Listing.list(.Quizzes { course: course.id.clone() })?, course)?
+}
+
+pub fn grades(course: Course) -> Report needs { Listing } fails { Failure } {
+    parse.grades(Listing.list(.Grades { course: course.id.clone() })?, course.id)?
+}
+
+pub fn attendance(course: Course) -> Report needs { Listing } fails { Failure } {
+    parse.attendance(Listing.list(.Attendance { course: course.id.clone() })?, course.id)?
+}
+
+pub fn board_posts(board: str) -> Rows<BoardPost> needs { Listing } fails { Failure } {
+    let posts = parse.board_posts(Listing.list(.Board { id: board.clone() })?)?
+    Rows { items: posts.items.clone(), complete: posts.last, warnings: [] }
+}
+
+/// The posts of every notice board in a course.
+pub fn notices(course: Course) -> Rows<Notice> needs { Listing } fails { Failure } {
+    let out: Rows<Notice> = Rows.all([])
+    for board in activities(course)? {
+        if !parse.is_notice_board(board) { continue }
+        let .Some(board_ref) = board.reference.clone() else {
+            fail shape("notice board contained no canonical module reference")
+        }
+        let .Module { id, .. } = Ref.parse(board_ref)? else {
+            fail shape("notice board contained no canonical module reference")
+        }
+        let posts = board_posts(id)?
+        out.complete = out.complete && posts.complete
+        for post in posts.items {
+            let .Some(reference) = post.reference.clone() else {
+                fail shape("notice post contained no canonical post reference")
+            }
+            let posted_at: Option<str> = match post.posted {
+                .Some(text) => klms.date.normalize(text),
+                .None => .None,
+            }
+            out.items.push(Notice {
+                reference,
+                board_ref: board_ref.clone(),
+                course_id: course.id.clone(),
+                course_ref: course.reference.clone(),
+                title: post.title.clone(),
+                posted_at,
+                posted_text: post.posted.clone(),
+                url: post.url.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// The files, folders, pages and links in a course.
+pub fn files(course: Course) -> Vec<CourseFile> needs { Listing } fails { Failure } {
+    let out: Vec<CourseFile> = []
+    for a in activities(course)? {
+        if !klms.text.among(a.kind, ["resource", "folder", "page", "coursefile", "url"]) { continue }
+        out.push(CourseFile {
+            reference: a.reference.clone(),
+            id: a.id.clone(),
+            kind: a.kind.clone(),
+            title: a.title.clone(),
+            course_id: course.id.clone(),
+            course_ref: course.reference.clone(),
+            week: a.week,
+            section: a.section.clone(),
+            url: a.url.clone(),
+            downloadable: klms.text.among(a.kind, ["resource", "coursefile"]) && a.url is .Some(_),
+        })
+    }
+    out
+}
+
+/// Upcoming events. `today` is the date in Seoul.
+pub fn calendar(today: std.time.Date) -> parse.Calendar needs { Listing } fails { Failure } {
+    parse.calendar(Listing.list(.Calendar)?, today)?
+}
+
+/// Opens one assignment, quiz or board post and reads it.
+pub fn read(what: Ref) -> Reading needs { Opening } fails { Failure } {
+    let page = Opening.open(what)?
+    match what {
+        .Post { .. } => parse.post(page)?,
+        .Module { kind, .. } => parse.reading(page, kind)?,
+        .Course { .. } => fail usage("resource reference does not identify this command's resource kind"),
+    }
+}

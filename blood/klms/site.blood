@@ -1,0 +1,33 @@
+/// The KLMS origin this program talks to.
+namespace klms
+
+pub struct Site {
+    pub url: std.url.Url
+}
+
+pub fn Site.parse(s: str) -> Site fails { Failure } {
+    let url = std.url.parse(s) catch { _ => fail Failure.new(.ConfigError, "invalid KLMS base URL: $s") }
+    if klms.link.has_userinfo(url) || url.query is .Some(_) || url.fragment is .Some(_) {
+        fail Failure.new(.ConfigError, "KLMS base URL must not contain credentials, query, or fragment")
+    }
+    if url.scheme != "https" && !(url.scheme == "http" && klms.link.is_loopback(url)) {
+        fail Failure.new(.ConfigError, "KLMS base URL must use HTTPS (HTTP is loopback-only)")
+    }
+    let root = std.url.parse("${klms.link.origin(url)}/") catch {
+        _ => fail Failure.new(.ConfigError, "invalid KLMS base URL: $s"),
+    }
+    Site { url: root }
+}
+
+pub fn Site.owns(site: Site, url: std.url.Url) -> bool { klms.link.same_origin(site.url, url) }
+
+/// The full address of a path on this site.
+pub fn Site.at(site: Site, path: str) -> str { "${klms.link.origin(site.url)}$path" }
+
+/// A path or address as a URL on this site, or a refusal.
+pub fn Site.resolve(site: Site, path: str) -> std.url.Url fails { Failure } {
+    let url = std.url.resolve(site.url.text, path) catch { _ => fail shape("invalid KLMS path: $path") }
+    if !site.owns(url) { fail shape("cross-origin request path refused") }
+    if klms.link.has_userinfo(url) { fail shape("request URL must not contain userinfo") }
+    url
+}

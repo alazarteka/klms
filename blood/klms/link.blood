@@ -1,0 +1,110 @@
+/// URL helpers: reading queries, comparing origins, and showing a URL without its secrets.
+namespace klms.link
+
+/// Decoded `key=value` pairs of a URL's query, in order. Never fails: a broken escape is kept as
+/// written and bad UTF-8 is replaced, as browsers do.
+pub fn pairs(url: std.url.Url) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let query = url.query ?? { return out }
+    for field in query.split("&") {
+        if field.is_empty() { continue }
+        let (key, value) = klms.text.cut(field, "=") ?? (field.clone(), "")
+        out.push((decode(key), decode(value)))
+    }
+    out
+}
+
+priv fn decode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    out
+}
+
+/// The first value named `key`.
+pub fn value(url: std.url.Url, key: str) -> Option<str> {
+    for pair in pairs(url) {
+        if pair.0 == key { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+/// The first all-digit value under any of `keys`.
+pub fn id(url: std.url.Url, keys: [str]) -> Option<str> {
+    for pair in pairs(url) {
+        if klms.text.among(pair.0, keys) && klms.text.all_digits(pair.1) { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+/// Whether the query uses only `keys`, each at most once.
+pub fn only(url: std.url.Url, keys: [str]) -> bool {
+    let seen: Vec<str> = []
+    for pair in pairs(url) {
+        if !klms.text.among(pair.0, keys) || seen.contains(pair.0) { return false }
+        seen.push(pair.0.clone())
+    }
+    true
+}
+
+pub fn form(fields: Vec<(str, str)>) -> str {
+    let out = ""
+    for field in fields {
+        if !out.is_empty() { out.push("&") }
+        std.url.encode_form(mut out, field.0)
+        out.push("=")
+        std.url.encode_form(mut out, field.1)
+    }
+    out
+}
+
+pub fn same_origin(a: std.url.Url, b: std.url.Url) -> bool {
+    a.scheme == b.scheme && a.host == b.host && a.port == b.port
+}
+
+pub fn has_userinfo(url: std.url.Url) -> bool { !url.userinfo.is_empty() }
+
+/// `href` read from a page at `base`, when it is a web address.
+pub fn web(base: std.url.Url, href: str) -> Option<std.url.Url> {
+    let url = (try std.url.resolve(base.text, href)).ok()?
+    if url.scheme == "http" || url.scheme == "https" { .Some(url) } else { .None }
+}
+
+/// `scheme://host[:port]`
+pub fn origin(url: std.url.Url) -> str {
+    let out = "${url.scheme}://${url.host}"
+    if url.port is .Some(port) { out.push(":$port") }
+    out
+}
+
+/// `url` with another query, and no login name or fragment.
+pub fn with_query(url: std.url.Url, query: str) -> str {
+    let start = "${url.scheme}:"
+    let out = if url.text.starts_with("${url.scheme}://") { origin(url) } else { start }
+    out.push(url.path)
+    if !query.is_empty() {
+        out.push("?")
+        out.push(query)
+    }
+    out
+}
+
+/// How a URL is shown: no login name, no fragment, and secret-looking query values redacted.
+pub fn display(url: std.url.Url) -> str {
+    let fields = pairs(url)
+    for i in 0..fields.len() {
+        if sensitive(fields[i].0) { fields[i].1 = "[REDACTED]" }
+    }
+    with_query(url, form(fields))
+}
+
+/// Whether a query or JSON key names something secret.
+pub fn sensitive(key: str) -> bool {
+    let k = klms.text.lower(key)
+    klms.text.among(k, ["sesskey", "logintoken", "moodlesession", "key", "sig"])
+        || k.ends_with("token") || k.ends_with("signature")
+}
+
+pub fn is_loopback(url: std.url.Url) -> bool {
+    url.host == "localhost" || url.host == "[::1]"
+        || url.host.starts_with("127.") && klms.text.all_digits(url.host.replace(".", ""))
+}

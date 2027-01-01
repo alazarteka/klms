@@ -1,0 +1,62 @@
+namespace klms
+
+// policy.rs has no tests of its own; these are the client.rs cases that exercise the endpoint
+// policy and need no server.
+
+priv fn refusal_code<T>(r: Result<T, Failure>) -> Option<Code> {
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.code),
+    }
+}
+
+test "only https and loopback http base addresses are accepted" {
+    for base in ["https://klms.kaist.ac.kr", "http://127.0.0.1:9999", "http://[::1]:9"] {
+        let result = try Site.parse(base)
+        assert result is .Ok(_)
+    }
+    for base in ["http://[::2]:9", "http://example.com", "https://user@example.com"] {
+        let result = try Site.parse(base)
+        assert result is .Err(_)
+    }
+}
+
+priv fn read_target(site: Site, target: str) fails { Failure } {
+    let url = site.resolve(target)?
+    check_read(url)?
+}
+
+test "invalid links from the server fail as a shape change before transport" {
+    let site = Site.parse("http://127.0.0.1:9999")?
+    for target in [
+        "/mod/resource/view.php?id=7&action=delete",
+        "https://foreign.invalid/mod/resource/view.php?id=7",
+        "http://user@127.0.0.1:9999/pluginfile.php/1/file",
+    ] {
+        assert refusal_code(try read_target(site, target)) == Option.Some(Code.UpstreamShapeChanged)
+    }
+}
+
+test "a redirect to the enrolment page is permission denied" {
+    let from = std.url.parse("https://klms.kaist.ac.kr/course/view.php?id=7")?
+    let to = std.url.parse("https://klms.kaist.ac.kr/enrol/index.php?id=7")?
+    match try check_redirect(from, to) {
+        .Ok(_) => { assert false },
+        .Err(e) => {
+            assert e.code == Code.PermissionDenied
+            assert e.code.exit_status() == 13
+        },
+    }
+}
+
+test "a redirect to the login page still requires authentication" {
+    let from = std.url.parse("https://klms.kaist.ac.kr/course/view.php?id=7")?
+    let to = std.url.parse("https://klms.kaist.ac.kr/login/index.php")?
+    match try check_redirect(from, to) {
+        .Ok(_) => { assert false },
+        .Err(e) => {
+            assert e.code == Code.AuthRequired
+            assert e.code.exit_status() == 10
+        },
+    }
+}

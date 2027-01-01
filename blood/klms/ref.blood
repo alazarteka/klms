@@ -1,0 +1,138 @@
+/// Typed references: short, stable names for the things KLMS shows, such as `assign:201`.
+namespace klms
+
+@derive(Eq, Show)
+pub enum Ref {
+    Course { id: str }
+    /// Any Moodle activity, by its module name (`assign`, `quiz`, `courseboard`, `resource`, ...).
+    Module { kind: str, id: str }
+    Post { board: str, id: str }
+}
+
+priv fn is_video(kind: str) -> bool {
+    klms.text.among(kind, ["vod", "lti", "panopto", "panoptocourseembed"])
+}
+
+pub fn Ref.parse(s: str) -> Ref fails { Failure } {
+    parse_ref(s) ?? fail usage("invalid resource reference ${klms.text.quoted(s)}")
+}
+
+priv fn parse_ref(s: str) -> Option<Ref> {
+    let parts = s.split(":")
+    if !klms.text.all_digits(parts[parts.len() - 1]) { return .None }
+    let id = parts[parts.len() - 1].clone()
+    if parts.len() == 2 {
+        let name = parts[0].clone()
+        if name == "course" { return .Some(.Course { id }) }
+        let kind: str = if name == "board" { "courseboard" } else if name == "file" { "resource" }
+            else if name == "assign" || name == "quiz" || is_video(name) { name } else { return .None }
+        return .Some(.Module { kind, id })
+    }
+    if parts.len() == 3 && parts[0] == "board-post" && klms.text.all_digits(parts[1]) {
+        return .Some(.Post { board: parts[1].clone(), id })
+    }
+    if parts.len() == 3 && parts[0] == "activity" && is_module_name(parts[1]) {
+        return .Some(.Module { kind: parts[1].clone(), id })
+    }
+    .None
+}
+
+priv fn is_module_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s) {
+        if !(b >= 'a' && b <= 'z' || std.text.is_ascii_digit(b) || b == '_') { return false }
+    }
+    true
+}
+
+/// The reference for an activity as a course page lists it. KLMS serves course files under two
+/// module names; both are one kind of file here.
+pub fn Ref.of_activity(kind: str, id: Option<str>, url: Option<std.url.Url>) -> Option<Ref> {
+    let number: str = match id {
+        .Some(given) => given.clone(),
+        .None => klms.link.value(url.clone()?, "id")?,
+    }
+    let name = klms.text.lower(kind)
+    if !klms.text.all_digits(number) || !is_module_name(name) { return .None }
+    .Some(.Module { kind: if name == "coursefile" { "resource" } else { name }, id: number })
+}
+
+pub fn Ref.of_url(url: std.url.Url) -> Option<Ref> {
+    Ref.of_activity(module_name(url)?, .None, .Some(url.clone()))
+}
+
+/// The path segment after `/mod/`.
+pub fn module_name(url: std.url.Url) -> Option<str> {
+    let parts = url.path.split("/")
+    for i in 0..parts.len() {
+        if parts[i] == "mod" && i + 1 < parts.len() { return .Some(parts[i + 1].clone()) }
+    }
+    .None
+}
+
+pub fn Ref.path(r: Ref) -> str {
+    match r {
+        .Course { id } => "/course/view.php?id=$id",
+        .Module { kind, id } => "/mod/$kind/view.php?id=$id",
+        .Post { board, id } => "/mod/courseboard/article.php?id=$board&bwid=$id",
+    }
+}
+
+pub fn Ref.text(r: Ref) -> str {
+    match r {
+        .Course { id } => "course:$id",
+        .Post { board, id } => "board-post:$board:$id",
+        .Module { kind, id } => {
+            if kind == "courseboard" { return "board:$id" }
+            if kind == "resource" { return "file:$id" }
+            if kind == "assign" || kind == "quiz" || is_video(kind) { return "$kind:$id" }
+            "activity:$kind:$id"
+        },
+    }
+}
+
+/// What a command accepts: `assign`, `quiz` or `courseboard` activities, or board posts.
+@derive(Copy, Eq)
+pub enum Want { Assignment, Quiz, Board, Post }
+
+priv fn Want.module(w: Want) -> Option<str> {
+    match w {
+        .Assignment => .Some("assign"),
+        .Quiz => .Some("quiz"),
+        .Board => .Some("courseboard"),
+        .Post => .None,
+    }
+}
+
+priv fn Want.accepts(w: Want, r: Ref) -> bool {
+    match r {
+        .Course { .. } => false,
+        .Post { .. } => w is .Post,
+        .Module { kind, .. } => w.module() == Option.Some(kind.clone()),
+    }
+}
+
+/// What the user typed (a reference, a bare id, or a KLMS address) as a reference of the wanted
+/// kind. An address only identifies the thing; it is never itself requested.
+pub fn Ref.operand(s: str, want: Want, site: Site) -> Ref fails { Failure } {
+    if s.starts_with("/") || s.starts_with("https://") || s.starts_with("http://") {
+        let url = std.url.resolve(site.url.text, s) catch { _ => fail usage("invalid detail URL") }
+        if klms.link.has_userinfo(url) { fail usage("detail URL must not contain userinfo") }
+        let found = detail_ref(url)
+        let .Some(r) = found else {
+            fail usage("expected this resource kind's detail endpoint with only its identity parameters")
+        }
+        if !want.accepts(r) {
+            fail usage("expected this resource kind's detail endpoint with only its identity parameters")
+        }
+        if !site.owns(url) { fail usage("cross-origin request path refused") }
+        return r
+    }
+    if klms.text.all_digits(s) {
+        let kind = want.module() ?? fail usage("numeric id is ambiguous; use a typed reference")
+        return .Module { kind, id: s.clone() }
+    }
+    let r = Ref.parse(s)?
+    if !want.accepts(r) { fail usage("resource reference does not identify this command's resource kind") }
+    r
+}

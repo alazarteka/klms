@@ -1,0 +1,167 @@
+/// Parsers for boards, and for one assignment, quiz or post as readable text.
+namespace klms.parse
+
+/// A page's rows, and whether KLMS offers a further page after it.
+pub struct Posts {
+    pub items: Vec<klms.BoardPost>
+    pub last: bool
+}
+
+pub fn board_posts(page: klms.Document) -> Posts fails { klms.Failure } {
+    let board = klms.link.value(page.url, "id")
+    if board is .Some(id) {
+        if !klms.text.all_digits(id) { fail klms.shape("board page had no numeric board id") }
+    }
+    let dom = klms.Dom.read(page.body)?
+    let out: Vec<klms.BoardPost> = []
+    let seen: std.Set<str> = std.Set.new()
+    let links = post_links(dom, page.url)
+    for link in links {
+        if link.url.path != "/mod/courseboard/article.php" { continue }
+        let post = klms.link.id(link.url, ["bwid"]) ?? { continue }
+        if klms.link.id(link.url, ["id"]) is .None { continue }
+        // An icon link must not claim the post before the link that names it.
+        let title = dom.text(link.anchor)
+        if title.is_empty() || seen.contains(post) { continue }
+        seen.insert(post.clone())
+        let reference: Option<str> = match board {
+            .Some(id) => .Some(klms.Ref.Post { board: id.clone(), id: post.clone() }.text()),
+            .None => .None,
+        }
+        out.push(klms.BoardPost {
+            board_id: board.clone(),
+            id: post,
+            reference,
+            title,
+            posted: posted(dom, link.anchor),
+            url: klms.link.display(link.url),
+        })
+    }
+    // Any link that names a post, whatever its address, must belong to a post found above.
+    let clear = dom.any(".courseboard, table.generaltable, table.board-list")
+    for link in links {
+        clear = clear && seen.contains(klms.link.id(link.url, ["bwid"]) ?? "")
+    }
+    if !clear { fail klms.shape("board region is missing or has unrecognized post links") }
+    Posts { items: out, last: !dom.any(klms.page.NEXT) }
+}
+
+priv struct PostLink {
+    anchor: u64
+    url: std.url.Url
+}
+
+priv fn post_links(dom: klms.Dom, base: std.url.Url) -> Vec<PostLink> {
+    let out: Vec<PostLink> = []
+    for anchor in dom.all(0, ".courseboard a[href], table.generaltable a[href], table.board-list a[href]") {
+        let url = klms.page.href(dom, anchor, base) ?? { continue }
+        if url.path.starts_with("/mod/courseboard/") && klms.link.value(url, "bwid") is .Some(_) {
+            out.push(PostLink { anchor, url })
+        }
+    }
+    out
+}
+
+/// The first cell of the post's table row that reads as a date.
+priv fn posted(dom: klms.Dom, anchor: u64) -> Option<str> {
+    for up in dom.ancestors(anchor) {
+        if dom.tag(up) != "tr" { continue }
+        for cell in dom.all(up, "td") {
+            let text = dom.text(cell)
+            if klms.date.normalize(text) is .Some(_) { return .Some(text) }
+        }
+        return .None
+    }
+    .None
+}
+
+pub fn is_notice_board(activity: klms.Activity) -> bool {
+    klms.text.same(activity.kind, "courseboard")
+        && (klms.text.lower(activity.title).contains("notice") || activity.title.contains("공지"))
+}
+
+/// One assignment or quiz page.
+pub fn reading(page: klms.Document, kind: str) -> klms.Reading fails { klms.Failure } {
+    let dom = klms.Dom.read(page.body)?
+    let id = klms.link.id(page.url, ["id"])
+    klms.page.identify(dom, kind, id)?
+    if !dom.any("#region-main, [role=main], main") {
+        fail klms.shape("detail page contained no recognizable resource region")
+    }
+    let title = dom.first_text(".page-header-headings h1, #page-header h1, h1, title") ?? "$kind detail"
+    let anchors: Vec<u64> = match klms.page.content(dom) {
+        .Some(root) => dom.all(root, "a[href]"),
+        .None => [],
+    }
+    let reference: Option<str> = match klms.Ref.of_activity(kind, id, .Some(page.url.clone())) {
+        .Some(r) => .Some(r.text()),
+        .None => .None,
+    }
+    let text = klms.page.content_text(dom)
+    bounded(klms.Reading {
+        id,
+        board_id: .None,
+        reference,
+        kind: kind.clone(),
+        title,
+        url: klms.link.display(page.url),
+        text,
+        text_truncated: false,
+        links: klms.page.links(dom, anchors, page.url, 101),
+        links_truncated: false,
+    })
+}
+
+/// One board post. The page around it holds changing counters, links to neighbouring posts and a
+/// password dialog; only the subject, body and attachments are the post.
+pub fn post(page: klms.Document) -> klms.Reading fails { klms.Failure } {
+    let dom = klms.Dom.read(page.body)?
+    let root = dom.first(0, ".courseboard_view") ?? fail klms.shape("notice page contained no recognizable post region")
+    let title: str = match dom.first(root, ".courseboard_view > .subject > h3") {
+        .Some(id) => dom.visible_text(id),
+        .None => "",
+    }
+    if title.is_empty() { fail klms.shape("notice page contained no recognizable post title") }
+    let body = dom.first(root, ".courseboard_view > .content") ?? fail klms.shape("notice page contained no recognizable post body")
+    let anchors = dom.all(root, ".courseboard_view > .content a[href], .courseboard_view > .info > .files a[href]")
+    let board = klms.link.id(page.url, ["id"])
+    let id = klms.link.id(page.url, ["bwid"])
+    let reference: Option<str> = match (board.clone(), id.clone()) {
+        (.Some(b), .Some(p)) => .Some("board-post:$b:$p"),
+        _ => .None,
+    }
+    bounded(klms.Reading {
+        id,
+        board_id: board,
+        reference,
+        kind: "courseboard-post",
+        title,
+        url: klms.link.display(page.url),
+        text: klms.page.without_markup(dom.visible_text(body)),
+        text_truncated: false,
+        links: klms.page.links(dom, anchors, page.url, 101),
+        links_truncated: false,
+    })
+}
+
+priv const MAX_TEXT_CHARS: u64 = 100_000
+priv const MAX_LINKS: u64 = 100
+
+/// Cuts very long text and link lists, and says so.
+priv fn bounded(move r: klms.Reading) -> klms.Reading {
+    let i: u64 = 0
+    let chars: u64 = 0
+    while i < r.text.len() && chars < MAX_TEXT_CHARS {
+        i += std.text.decode_char(r.text, i).len
+        chars += 1
+    }
+    if i < r.text.len() {
+        r.text = r.text[..i].clone()
+        r.text_truncated = true
+    }
+    if r.links.len() > MAX_LINKS {
+        r.links.truncate(MAX_LINKS)
+        r.links_truncated = true
+    }
+    r
+}

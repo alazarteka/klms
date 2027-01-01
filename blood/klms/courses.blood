@@ -1,0 +1,308 @@
+/// Parsers for the dashboard, course pages, and the enrolled-course list.
+namespace klms.parse
+
+/// A page KLMS answered with, and the address it was finally served from.
+priv fn course_of(id: str, title: str, code: Option<str>, url: str) -> klms.Course {
+    let term: Option<str> = match code {
+        .Some(c) => term_of(c),
+        .None => .None,
+    }
+    klms.Course { id: id.clone(), reference: "course:$id", title: title.clone(), code: code.clone(), term, url: url.clone() }
+}
+
+pub fn dashboard(page: klms.Document) -> klms.Dashboard fails { klms.Failure } {
+    let dom = klms.Dom.read(page.body)?
+    let courses = dashboard_courses(dom, page.url)
+    if courses.is_empty() {
+        fail klms.shape("authenticated dashboard contained no recognizable course links")
+    }
+    let term: Option<str> = match (selected(dom, "select[name=year]"), selected(dom, "select[name=semester]")) {
+        (.Some(year), .Some(semester)) => .Some("$year $semester"),
+        _ => .None,
+    }
+    let upcoming = klms.page.links(
+        dom,
+        dom.all(0, ".block_timeline a[href], [data-region=event-list-content] a[href]"),
+        page.url,
+        1_000_000,
+    )
+    klms.Dashboard {
+        term,
+        course_count: courses.len(),
+        courses,
+        courses_complete: true,
+        upcoming_count: upcoming.len(),
+        upcoming,
+        upcoming_complete: true,
+    }
+}
+
+/// The chosen option of a `<select>`, or its first.
+priv fn selected(dom: klms.Dom, css: str) -> Option<str> {
+    let at = dom.first(0, css)?
+    for option in ["option[selected]", "option"] {
+        if dom.first(at, option) is .Some(id) { return .Some(dom.text(id)) }
+    }
+    .None
+}
+
+priv fn dashboard_courses(dom: klms.Dom, base: std.url.Url) -> Vec<klms.Course> {
+    let out: Vec<klms.Course> = []
+    let seen: std.Set<str> = std.Set.new()
+    for anchor in dom.all(0, "a[href*='course/view.php']") {
+        let url = klms.page.href(dom, anchor, base) ?? { continue }
+        let id = klms.link.id(url, ["id"]) ?? { continue }
+        if seen.contains(id) { continue }
+        let title = dom.text(anchor)
+        // An icon link must not claim the course before the link that names it.
+        if title.is_empty() { continue }
+        seen.insert(id.clone())
+        if is_noise(title) { continue }
+        let code = course_code(title)
+        if code is .None {
+            // The code is often printed beside the link; look a few elements out.
+            let around = dom.ancestors(anchor)
+            for i in 0..std.num.min(around.len(), 5) {
+                code = course_code(dom.text(around[i]))
+                if code is .Some(_) { break }
+            }
+        }
+        out.push(course_of(id, title, code, klms.link.display(url)))
+    }
+    out
+}
+
+/// KAIST-wide help and sample pages that Moodle lists among courses.
+priv fn is_noise(title: str) -> bool {
+    let t = klms.text.lower(klms.text.trim(title))
+    klms.text.among(t, [
+        "exam bank", "기출문제은행", "micro learning", "teaching skills", "learning skills",
+        "how to use panopto", "guide to klms", "how to use klms",
+    ]) || t.contains("panopto guide")
+}
+
+priv fn has_digit(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if std.text.is_ascii_digit(b) { return true }
+    }
+    false
+}
+
+priv fn has_letter(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if std.text.is_ascii_alpha(b) { return true }
+    }
+    false
+}
+
+/// `CS30300_2026_1` in the last parentheses, or a dotted code such as `CS.30300`.
+pub fn course_code(title: str) -> Option<str> {
+    if klms.text.rcut(title, "(") is .Some(parts) {
+        if klms.text.cut(parts.1, ")") is .Some(inner) {
+            let code = klms.text.trim(inner.0)
+            if code.contains("_") && has_digit(code) { return .Some(code) }
+        }
+    }
+    for word in klms.text.words(title) {
+        let from: u64 = 0
+        let to = word.len()
+        while from < to && is_bracket(word.byte(from)) { from += 1 }
+        while to > from && is_bracket(word.byte(to - 1)) { to -= 1 }
+        let token = word[from..to].clone()
+        if token.contains(".") && has_letter(token) && has_digit(token) { return .Some(token) }
+    }
+    .None
+}
+
+priv fn is_bracket(b: u8) -> bool { b == '(' || b == ')' || b == ',' || b == ':' }
+
+/// `2026-1` from a code ending in `_2026_1`.
+pub fn term_of(code: str) -> Option<str> {
+    let (head, semester) = klms.text.rcut(code, "_")?
+    let year = match klms.text.rcut(head, "_") {
+        .Some(parts) => parts.1,
+        .None => head,
+    }
+    if year.len() != 4 || !klms.text.all_digits(year) { return .None }
+    if !klms.text.among(semester, ["1", "2", "3", "4"]) { return .None }
+    .Some("$year-$semester")
+}
+
+/// One page of Moodle's enrolled-course answer: its courses, and where the next page starts.
+/// Only the documented fields are read, never images or media paths.
+pub fn enrolled(json: std.json.Value, site: klms.Site) -> (Vec<klms.Course>, u64) fails { klms.Failure } {
+    let records = json.get_view("courses") ?? fail klms.shape("enrolled courses response has no courses array")
+    if !records.is_array() { fail klms.shape("enrolled courses response has no courses array") }
+    let offset: Option<u64> = match json.get_view("nextoffset") {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+    let next = offset ?? fail klms.shape("enrolled courses response has no numeric nextoffset")
+    let out: Vec<klms.Course> = []
+    for i in 0..records.len() {
+        let record = records.at_view(i) ?? { break }
+        let id: u64 = match record.get_view("id") {
+            .Some(v) => v.as_u64() ?? 0,
+            .None => 0,
+        }
+        if id == 0 { fail klms.shape("enrolled course has no positive numeric id") }
+        let title = text_field(record, "fullname") ?? fail klms.shape("enrolled course has no title")
+        out.push(course_of("$id", title, text_field(record, "shortname"), site.at("/course/view.php?id=$id")))
+    }
+    (out, next)
+}
+
+priv fn text_field(record: std.json.Value, key: str) -> Option<str> {
+    let value = record.get_view(key)?.as_str()?
+    if klms.text.trim(value).is_empty() { .None } else { .Some(value) }
+}
+
+pub fn course_detail(page: klms.Document, move course: klms.Course) -> klms.CourseDetail fails { klms.Failure } {
+    let dom = klms.Dom.read(page.body)?
+    klms.page.identify(dom, "course", .Some(course.id.clone()))?
+    if dom.first_text(".page-header-headings h1, a.h1[href*='course/view.php'], h1") is .Some(title) {
+        if course_code(title) is .Some(code) { course.code = .Some(code) }
+        if course.code is .Some(code) {
+            if term_of(code) is .Some(term) { course.term = .Some(term) }
+        }
+        course.title = klms.text.trim(title.split("(")[0])
+    }
+    let content = dom.any(".course-content")
+    if !content && !dom.any("a.h1[href*='course/view.php']") {
+        fail klms.shape("course page contained no recognizable course region")
+    }
+    let count: u64 = if content { activities(page)?.len() } else { 0 }
+    klms.CourseDetail { course, professors: professors(dom), activity_count: count }
+}
+
+priv fn professors(dom: klms.Dom) -> Vec<str> {
+    let found = dom.all(0, ".teachers a, .teacher a, [class*=professor] a, [class*=instructor] a")
+    for block in dom.all(0, ".courseinfo .border-left") {
+        if klms.text.lower(dom.text(block)).starts_with("professors") {
+            for id in dom.all(block, "a.dropdown-toggle.text-primary") { found.push(id) }
+        }
+    }
+    let names: Vec<str> = []
+    for id in found {
+        let name = dom.text(id)
+        if !name.is_empty() && !names.contains(name) { names.push(name) }
+    }
+    names
+}
+
+pub fn activities(page: klms.Document) -> Vec<klms.Activity> fails { klms.Failure } {
+    let dom = klms.Dom.read(page.body)?
+    klms.page.identify(dom, "course", klms.link.id(page.url, ["id"]))?
+    let out = course_activities(dom, page.url)
+    // Every module link in the course content must belong to an activity found above; otherwise
+    // the page has a layout this parser only half understands.
+    let known: std.Set<str> = std.Set.new()
+    for row in out {
+        if row.id is .Some(id) { known.insert(id.clone()) }
+        let .Some(text) = row.url.clone() else { continue }
+        let url = std.url.parse(text) catch { _ => continue }
+        if klms.page.is_module_view(url) {
+            if klms.link.id(url, ["id"]) is .Some(id) { known.insert(id) }
+        }
+    }
+    let clear = dom.any(".course-content")
+    for anchor in dom.all(0, ".course-content a[href]") {
+        let url = klms.page.href(dom, anchor, page.url) ?? { continue }
+        if !klms.link.same_origin(url, page.url) || !klms.page.is_module_view(url) { continue }
+        clear = clear && known.contains(klms.link.id(url, ["id"]) ?? "")
+    }
+    if !clear { fail klms.shape("course content is missing or has unrecognized activity links") }
+    out
+}
+
+priv fn course_activities(dom: klms.Dom, base: std.url.Url) -> Vec<klms.Activity> {
+    let out: Vec<klms.Activity> = []
+    let seen: std.Set<str> = std.Set.new()
+    for module in dom.all(0, ".course-content li.activity, .course-content .activity-item[data-id]") {
+        let id = klms.text.after(dom.attr(module, "id") ?? "", "module-")
+        if id is .None { id = dom.attr(module, "data-id") }
+        let url = activity_url(dom, module, base)
+        let title = activity_title(dom, module) ?? "Untitled activity"
+        let kind = activity_kind(dom, module, url)
+        let section = section_title(dom, module)
+        let key = id ?? { if url is .Some(u) { u.text.clone() } else { title.clone() } }
+        if seen.contains(key) { continue }
+        seen.insert(key.clone())
+        let reference: Option<str> = match klms.Ref.of_activity(kind, id, url) {
+            .Some(r) => .Some(r.text()),
+            .None => .None,
+        }
+        let week: Option<u64> = match section {
+            .Some(s) => klms.page.week(s),
+            .None => .None,
+        }
+        let external = false
+        let shown: Option<str> = .None
+        if url is .Some(u) {
+            external = !klms.link.same_origin(u, base)
+            shown = .Some(klms.link.display(u))
+        }
+        out.push(klms.Activity { id: id.clone(), reference, kind, title, week, section, url: shown, external })
+    }
+    out
+}
+
+priv fn activity_url(dom: klms.Dom, module: u64, base: std.url.Url) -> Option<std.url.Url> {
+    if dom.first(module, "a[href]") is .Some(a) { return klms.page.href(dom, a, base) }
+    for node in dom.all(module, "[onclick*='downloadFile']") {
+        if download_target(dom.attr(node, "onclick") ?? "") is .Some(target) { return klms.link.web(base, target) }
+    }
+    .None
+}
+
+/// The address inside `downloadFile('...')`.
+pub fn download_target(script: str) -> Option<str> {
+    for quote in ["'", "\""] {
+        let rest = klms.text.cut(script, "downloadFile($quote") ?? { continue }
+        let target = klms.text.trim(rest.1.split(quote)[0])
+        if target.starts_with("/") || target.starts_with("https://") { return .Some(target) }
+    }
+    .None
+}
+
+priv fn activity_title(dom: klms.Dom, module: u64) -> Option<str> {
+    for css in [".instancename, .activityname, .activity-title", "a[href]"] {
+        if dom.first(module, css) is .Some(id) {
+            let title = dom.text(id)
+            if !title.is_empty() { return .Some(title) }
+        }
+    }
+    .None
+}
+
+priv fn activity_kind(dom: klms.Dom, module: u64, url: Option<std.url.Url>) -> str {
+    for class in dom.classes(module) {
+        if klms.text.after(class, "modtype_") is .Some(kind) { return kind }
+    }
+    if url is .Some(u) {
+        if klms.module_name(u) is .Some(kind) { return kind }
+    }
+    "activity"
+}
+
+/// The heading of the nearest enclosing element that has one.
+priv fn section_title(dom: klms.Dom, module: u64) -> Option<str> {
+    for up in dom.ancestors(module) {
+        if dom.first(up, ".sectionname, .section-title, h3") is .Some(id) {
+            let title = dom.text(id)
+            return if title.is_empty() { .None } else { .Some(title) }
+        }
+    }
+    .None
+}
+
+/// Whether the course page shows only some weeks and offers the rest under "All", which its week
+/// picker links as `javascript:M.course.format.dayselect(0, <course>, ...)`.
+pub fn has_all_weeks(page: klms.Document, course: str) -> bool fails { klms.Failure } {
+    let dom = klms.Dom.read(page.body)?
+    for id in dom.all(0, "a[href*='dayselect']") {
+        let href = klms.text.squash(dom.attr(id, "href") ?? "").replace(" ", "")
+        if href.contains("format.dayselect(0,$course,") { return true }
+    }
+    false
+}

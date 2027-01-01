@@ -1,0 +1,37 @@
+namespace klms
+
+test "the module name is read from Moodle paths" {
+    let cases: Vec<(str, Option<str>)> = [
+        ("/mod/quiz/view.php?id=7", .Some("quiz")),
+        ("/mod", .None),
+        ("/course/view.php?id=7", .None),
+    ]
+    for c in cases {
+        assert module_name(std.url.parse("https://a.test${c.0}")?) == c.1
+    }
+}
+
+test "canonical refs round trip to paths" {
+    let reference = Ref.parse("board-post:12:34")?
+    assert reference.text() == "board-post:12:34"
+    assert reference.path() == "/mod/courseboard/article.php?id=12&bwid=34"
+    assert Ref.parse("quiz:7")?.path() == "/mod/quiz/view.php?id=7"
+    let bare = try Ref.parse("123")
+    assert bare is .Err(_)
+    let text = try Ref.parse("assign:not-a-number")
+    assert text is .Err(_)
+}
+
+test "inferred references obey the same identity rules as typed input" {
+    for id in ["", "oops", "-1", "1:2", "１２"] {
+        assert Ref.of_activity("assign", .Some(id.clone()), .None) is .None
+        let url = std.url.parse("https://klms.kaist.ac.kr/mod/assign/view.php?id=$id")?
+        assert Ref.of_activity("assign", .None, .Some(url.clone())) is .None
+        assert Ref.of_url(url) is .None
+    }
+    assert Ref.of_activity("", .Some("7"), .None) is .None
+    for kind in ["assign", "quiz", "courseboard", "resource", "vod", "CUSTOM"] {
+        let reference = Ref.of_activity(kind, .Some("007"), .None) ?? { assert false; return }
+        assert Ref.parse(reference.text())? == reference
+    }
+}

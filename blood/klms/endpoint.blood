@@ -1,0 +1,92 @@
+/// Which KLMS addresses may be read at all, and where a read may be redirected.
+/// Everything not listed here is refused before a request is made.
+namespace klms
+
+/// What Moodle's read-only file endpoint understands; anything else (a sesskey, say) is refused.
+priv const PLUGINFILE_KEYS: [str; 6] = ["file", "forcedownload", "preview", "offline", "embed", "time"]
+
+priv const MODULES: [str; 12] = [
+    "assign", "quiz", "courseboard", "resource", "coursefile", "folder",
+    "page", "url", "vod", "lti", "panopto", "panoptocourseembed",
+]
+
+/// The `<kind>` of `/mod/<kind>/<page>` for a module this program reads.
+priv fn module_page(path: str, page: str) -> Option<str> {
+    let kind = klms.text.before(klms.text.after(path, "/mod/")?, "/$page")?
+    if klms.text.among(kind, MODULES) { .Some(kind) } else { .None }
+}
+
+/// A pasted detail address is an identity, never an arbitrary request target.
+pub fn detail_ref(url: std.url.Url) -> Option<Ref> {
+    let id = klms.link.value(url, "id")?
+    if !klms.text.all_digits(id) { return .None }
+    if url.path == "/mod/courseboard/article.php" && klms.link.only(url, ["id", "bwid"]) {
+        let post = klms.link.value(url, "bwid")?
+        if !klms.text.all_digits(post) { return .None }
+        return .Some(.Post { board: id, id: post })
+    }
+    if !klms.link.only(url, ["id"]) { return .None }
+    .Some(.Module { kind: module_page(url.path, "view.php")?, id })
+}
+
+pub fn is_pluginfile(url: std.url.Url) -> bool {
+    if url.path.starts_with("/pluginfile.php/") { return true }
+    let file = klms.link.value(url, "file") ?? ""
+    url.path == "/pluginfile.php" && file.starts_with("/") && file.len() > 1
+}
+
+pub fn check_read(url: std.url.Url) fails { Failure } {
+    let keys: Vec<str> = match url.path {
+        "/my/" => [],
+        "/course/view.php" => ["id", "section", "sectionid"],
+        "/calendar/view.php" => ["view", "time", "course", "lookahead", "category", "cal_d", "cal_m", "cal_y"],
+        "/grade/report/user/index.php" | "/local/lmsattendance/index.php" | "/mod/vod/viewer/index.php" => ["id"],
+        "/mod/courseboard/article.php" => ["id", "bwid"],
+        "/mod/courseboard/view.php" => ["id", "page", "redirect", "forceview"],
+        _ if is_pluginfile(url) => PLUGINFILE_KEYS.to_vec(),
+        path if module_page(path, "view.php") is .Some(_) => ["id", "redirect", "forceview"],
+        path if module_page(path, "index.php") is .Some(_) => ["id"],
+        _ => fail shape("request accepts known content-read endpoints only"),
+    }
+    if !klms.link.only(url, keys) {
+        fail shape("request refuses unexpected, action, or secret query parameters")
+    }
+}
+
+/// Numerically equal ids under `key`, or none on either side.
+priv fn same_id(a: std.url.Url, b: std.url.Url, key: str) -> bool {
+    match (klms.link.value(a, key), klms.link.value(b, key)) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => klms.text.same_number(x, y),
+        _ => false,
+    }
+}
+
+/// Whether a read of `from` may continue at `to`.
+pub fn check_redirect(from: std.url.Url, to: std.url.Url) fails { Failure } {
+    if from.path == AJAX_PATH { fail shape("AJAX redirect refused") }
+    // KLMS answers an expired session by redirecting to its login page.
+    if klms.text.lower(to.path).contains("/login/") { fail expired_session() }
+    // Moodle sends a course or activity the account cannot open to the course's enrolment page;
+    // that is an access answer, not a markup change.
+    if to.path == "/enrol/index.php" { fail http_status(403, from.path) }
+    check_read(to)?
+    let ok = match module_page(from.path, "view.php") ?? "" {
+        "url" => true,
+        "resource" | "coursefile" if is_pluginfile(to) => true,
+        "folder" | "panoptocourseembed" if to.path == "/course/view.php" =>
+            klms.text.all_digits(klms.link.value(to, "id") ?? ""),
+        _ if is_pluginfile(from) => is_pluginfile(to),
+        _ => from.path == to.path && same_id(from, to, "id") && same_id(from, to, "bwid"),
+    }
+    if !ok { fail shape("redirect changed the operation's endpoint or resource identity") }
+}
+
+pub const AJAX_PATH: str = "/lib/ajax/service.php"
+
+/// Whether a page is KLMS's sign-in form, whatever address it came from.
+pub fn is_login_page(page: str) -> bool {
+    let lower = klms.text.lower(page)
+    lower.contains("name=\"username\"") && lower.contains("name=\"password\"")
+        || lower.contains("id=\"loginbtn\"")
+}
