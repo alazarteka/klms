@@ -72,9 +72,15 @@ pub struct Saved {
     pub content_type: Option<str>
 }
 
+/// Something done, and what went less than perfectly on the way.
+pub struct Done<T> {
+    pub data: T
+    pub warnings: Vec<str>
+}
+
 /// Saves a course file to this computer. Never overwrites.
 pub service Files {
-    fn save(source: str, out: str) -> Saved fails { Failure }
+    fn save(source: str, out: str) -> Done<Saved> fails { Failure }
 }
 
 /// The start of a response, as bytes.

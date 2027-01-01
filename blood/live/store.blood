@@ -1,0 +1,215 @@
+/// What sign-in leaves on this computer: the session, the remembered login, and a sign-in that is
+/// waiting for its code. All private files; only the vault ever holds a password.
+namespace klms.live
+
+@derive(Copy, Eq, Show)
+pub enum Method { Easy, Password }
+
+@derive(Copy, Eq, Show)
+pub enum Factor { Email, Sms }
+
+pub fn Method.name(m: Method) -> str { match m { .Easy => "easy", .Password => "password" } }
+pub fn Factor.name(f: Factor) -> str { match f { .Email => "email", .Sms => "sms" } }
+
+pub fn Method.parse(s: str) -> Option<Method> {
+    match s { "easy" => .Some(.Easy), "password" => .Some(.Password), _ => .None }
+}
+pub fn Factor.parse(s: str) -> Option<Factor> {
+    match s { "email" => .Some(.Email), "sms" => .Some(.Sms), _ => .None }
+}
+
+/// Where the files go.
+pub struct Places {
+    pub config: str
+    pub state: str
+}
+
+priv fn base_dir(name: str, fallback: str) -> str needs { std.sys.Env } fails { klms.Failure } {
+    if std.sys.Env.var_non_empty(name) is .Some(dir) { return "$dir/klms" }
+    let home = std.sys.Env.var_non_empty("HOME") ?? fail klms.config("HOME or $name is required for KLMS login")
+    "$home/$fallback/klms"
+}
+
+pub fn Places.from_env() -> Places needs { std.sys.Env } fails { klms.Failure } {
+    Places { config: base_dir("XDG_CONFIG_HOME", ".config")?, state: base_dir("XDG_STATE_HOME", ".local/state")? }
+}
+
+pub fn Places.session(p: Places) -> str { "${p.state}/session.json" }
+pub fn Places.pending(p: Places) -> str { "${p.state}/pending-login.json" }
+pub fn Places.identity(p: Places) -> str { "${p.config}/login.json" }
+pub fn Places.credentials(p: Places) -> str { "${p.config}/credentials.json" }
+
+priv const VERSION: u64 = 1
+priv const PENDING_SECONDS: u64 = 300
+
+priv fn port_of(url: std.url.Url) -> u16 { url.port ?? (if url.scheme == "https" { 443 } else { 80 }) }
+
+/// An origin with its port always written out, as saved files spell it.
+pub fn full_origin(url: std.url.Url) -> str { "${url.scheme}://${url.host}:${port_of(url)}" }
+
+/// Loopback test servers may move between ports; real origins must match.
+priv fn same_place(saved: str, site: std.url.Url) -> bool {
+    if saved == full_origin(site) { return true }
+    let url = std.url.parse(saved) catch { _ => return false }
+    klms.link.is_loopback(url) && url.scheme == "http" && klms.link.is_loopback(site) && site.scheme == "http"
+}
+
+pub fn epoch_seconds() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000_000).to_u64() }
+
+// ---- session ----
+
+@derive(std.Json)
+priv struct SessionFile {
+    version: u64
+    origin: str
+    created_at: u64
+    cookies: Vec<SavedCookie>
+    devices: Vec<str> = []
+}
+
+pub struct Saved {
+    pub created_at: u64
+    pub cookies: Vec<SavedCookie>
+    pub devices: Vec<str>
+}
+
+/// The value of the `Cookie` header this session sends.
+pub fn Saved.header(s: Saved) -> Option<str> {
+    if s.cookies.len() == 0 { .None } else { .Some(std.text.join(["${c.name}=${c.value}" for c in s.cookies], "; ")) }
+}
+
+priv fn check_cookies(cookies: Vec<SavedCookie>) fails { klms.Failure } {
+    if !cookies.all({ c => valid_cookie(c.name, c.value) }) { fail klms.config("saved session contains an invalid cookie") }
+}
+
+pub fn load_session(path: str, site: std.url.Url) -> Option<Saved> needs { std.sys.Fs } fails { klms.Failure } {
+    let .Some(text) = klms.live.disk.read_text(path, "KLMS session")? else { return .None }
+    let file: SessionFile = std.json.decode(text) catch { e => fail klms.config("invalid KLMS session $path: ${std.text.show(e)}") }
+    if file.version != VERSION { fail klms.config("unsupported KLMS session version ${file.version}; sign in again") }
+    if !same_place(file.origin, site) { fail klms.config("saved KLMS session belongs to a different origin; sign in again") }
+    check_cookies(file.cookies)?
+    .Some(Saved { created_at: file.created_at, cookies: file.cookies, devices: file.devices })
+}
+
+pub fn save_session(path: str, site: std.url.Url, cookies: Vec<SavedCookie>, devices: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock } fails { klms.Failure } {
+    check_cookies(cookies)?
+    let file = SessionFile {
+        version: VERSION,
+        origin: full_origin(site),
+        created_at: epoch_seconds(),
+        cookies: cookies.clone(),
+        devices: devices.clone(),
+    }
+    save_json(path, file, "session")?
+}
+
+priv fn save_json<T: std.Json>(path: str, value: T, what: str) needs { std.sys.Fs } fails { klms.Failure } {
+    klms.live.disk.write(path, std.json.encode_pretty(value), what)?
+}
+
+// ---- remembered login ----
+
+@derive(std.Json)
+priv struct IdentityFile {
+    version: u64
+    username: str
+    method: str
+    @std.Json(omit_empty) second_factor: Option<str> = .None
+    @std.Json(omit_empty) password_backend: Option<str> = .None
+}
+
+/// Who signed in last, and how. Never a password.
+@derive(Eq)
+pub struct Identity {
+    pub username: str
+    pub method: Method
+    pub factor: Option<Factor>
+    /// Name of the vault holding this account's password, when one is kept.
+    pub vault: Option<str>
+}
+
+/// Refuses names that could not be a KAIST login and could corrupt a keyring command line.
+pub fn check_username(name: str) fails { klms.Failure } {
+    let control = false
+    for c in name.chars() { if c < ' ' || c >= '\u{7f}' && c < '\u{a0}' { control = true } }
+    if name == "" || name != klms.text.trim(name) || name.len() > 254 || control {
+        fail klms.usage("login identifier must be a non-empty KAIST ID or email without control characters")
+    }
+}
+
+pub fn load_identity(path: str) -> Option<Identity> needs { std.sys.Fs } fails { klms.Failure } {
+    let .Some(text) = klms.live.disk.read_text(path, "remembered login")? else { return .None }
+    let file: IdentityFile = std.json.decode(text) catch { e => fail bad_identity(path, std.text.show(e)) }
+    if file.version != VERSION { fail bad_identity(path, "unsupported version ${file.version}") }
+    check_username(file.username) catch { f => fail bad_identity(path, f.message) }
+    let method = Method.parse(file.method) ?? fail bad_identity(path, "unknown method")
+    .Some(Identity { username: file.username, method, factor: Factor.parse(file.second_factor ?? ""), vault: file.password_backend })
+}
+
+priv fn bad_identity(path: str, detail: str) -> klms.Failure {
+    klms.config("invalid remembered login $path: $detail").with_hint("Run `klms auth forget` to discard it, then sign in again.")
+}
+
+pub fn save_identity(path: str, who: Identity) needs { std.sys.Fs } fails { klms.Failure } {
+    let second_factor: Option<str> = match who.factor { .Some(f) => .Some(f.name()), .None => .None }
+    let file = IdentityFile {
+        version: VERSION,
+        username: who.username.clone(),
+        method: who.method.name(),
+        second_factor,
+        password_backend: who.vault.clone(),
+    }
+    save_json(path, file, "remembered login")?
+}
+
+// ---- a sign-in waiting for its code ----
+
+/// What survives between "KAIST sent the code" and "the code was typed". Never a password.
+@derive(std.Json)
+pub struct Pending {
+    pub version: u64
+    pub klms_origin: str
+    pub username: str
+    pub second_factor: str
+    pub expires_at: u64
+    /// The last page shown, for `Referer` and `Origin`.
+    pub document_url: Option<str>
+    pub previous_devices: Vec<str>
+    pub jar: Jar
+}
+
+pub fn save_pending(path: str, p: Pending) needs { std.sys.Fs } fails { klms.Failure } { save_json(path, p, "pending login")? }
+
+pub fn pending_deadline() -> u64 needs { std.sys.Clock } { epoch_seconds() + PENDING_SECONDS }
+
+/// A pending sign-in still valid for `site`. Any unusable file is deleted so it cannot be retried.
+pub fn load_pending(path: str, site: std.url.Url) -> Pending needs { std.sys.Fs, std.sys.Clock } fails { klms.Failure } {
+    let text = klms.live.disk.read_text(path, "pending login")?
+        ?? fail klms.Failure.new(.CodeExpired, "no login is waiting for a verification code")
+    let p: Pending = std.json.decode(text) catch { _ => fail discard(path, "the pending login file is unreadable") }
+    if p.version != VERSION { fail discard(path, "the pending login file is from another klms version") }
+    if Factor.parse(p.second_factor) is .None { fail discard(path, "the pending login file is unreadable") }
+    if epoch_seconds() >= p.expires_at { fail discard(path, "the pending login expired") }
+    if !same_place(p.klms_origin, site) { fail discard(path, "the pending login belongs to a different KLMS origin") }
+    p
+}
+
+priv fn discard(path: str, message: str) -> klms.Failure needs { std.sys.Fs } {
+    let warnings: Vec<str> = []
+    let _ = klms.live.disk.forget(path, "pending login", mut warnings)
+    with_warnings(klms.Failure.new(.CodeExpired, message.clone()), warnings)
+}
+
+@derive(std.Json)
+priv struct WarningDetails { warnings: Vec<str> }
+
+/// A failure that also says what could not be cleaned up on the way out.
+pub fn with_warnings(move f: klms.Failure, warnings: Vec<str>) -> klms.Failure {
+    if warnings.len() == 0 { return f }
+    let message = "${f.message}; cleanup warnings: ${std.text.join(warnings, "; ")}"
+    let extra = std.json.encode(WarningDetails { warnings: warnings.clone() })
+    // Details are always an object, so the two can be written as one.
+    let details = match f.details { .Some(d) if d.len() > 2 => "${d[0..d.len() - 1]},${extra[1..]}", _ => extra }
+    klms.Failure { message, ..f }.with_details(details)
+}

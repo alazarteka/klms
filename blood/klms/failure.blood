@@ -100,6 +100,12 @@ pub fn Failure.with_details(move f: Failure, move json: str) -> Failure {
 /// KLMS answered, but not with a page this program understands.
 pub fn shape(move message: str) -> Failure { Failure.new(.UpstreamShapeChanged, move message) }
 
+/// Something on this computer is in the way: a setting, a file, a missing program.
+pub fn config(move message: str) -> Failure { Failure.new(.ConfigError, move message) }
+
+/// KAIST sign-in answered, but not as this program expects.
+pub fn protocol(move message: str) -> Failure { Failure.new(.AuthProtocolChanged, move message) }
+
 pub fn usage(move message: str) -> Failure { Failure.new(.Usage, move message) }
 
 pub fn expired_session() -> Failure {

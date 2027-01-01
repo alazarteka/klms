@@ -1,0 +1,440 @@
+/// The KAIST single sign-on conversation: what is sent, in which order, and what each answer means.
+/// Only KLMS and the sign-in server are ever contacted.
+namespace klms.live
+
+priv const AGENT: str = "kaist-prod-klms"
+priv const LINK: str = "/user/login/link"
+priv const MAX_PAGE: u64 = 1_048_576
+/// 60 polls, 3 seconds apart: the "three minutes" quoted to the person.
+priv const EASY_POLLS: u64 = 60
+priv const EASY_WAIT_SECONDS: i64 = 3
+
+/// Everything one conversation carries from step to step.
+pub struct Talk {
+    klms: std.url.Url
+    sso: std.url.Url
+    timeout_ms: u64
+    jar: Jar
+    /// The last page shown, for `Referer` and `Origin`.
+    page: Option<std.url.Url>
+}
+
+pub fn Talk.start(klms_at: std.url.Url, sso: std.url.Url, timeout_ms: u64) -> Talk fails { klms.Failure } {
+    let real = klms_at.scheme == "https" && klms_at.host == "klms.kaist.ac.kr" && sso.scheme == "https" && sso.host == "sso.kaist.ac.kr"
+    let test_server = klms_at.scheme == "http" && klms.link.is_loopback(klms_at) && sso.scheme == "http" && klms.link.is_loopback(sso)
+    if !real && !test_server {
+        fail klms.config("native login permits only KAIST production origins or loopback test origins")
+    }
+    Talk { klms: klms_at.clone(), sso: sso.clone(), timeout_ms, jar: Jar.new(), page: .None }
+}
+
+/// The sign-in server that belongs to a KLMS site. A test site plays both parts.
+pub fn sso_for(site: std.url.Url) -> std.url.Url {
+    if site.host != "klms.kaist.ac.kr" { return site.clone() }
+    std.url.parse("https://sso.kaist.ac.kr/") ?? site.clone()
+}
+
+// ---- requests ----
+
+priv fn check_origin(klms_at: std.url.Url, sso: std.url.Url, url: std.url.Url) fails { klms.Failure } {
+    if !klms.link.same_origin(url, klms_at) && !klms.link.same_origin(url, sso) {
+        fail klms.protocol("KAIST SSO attempted a redirect to an untrusted origin")
+    }
+    if klms.link.has_userinfo(url) { fail klms.protocol("SSO URL contained userinfo") }
+}
+
+/// Per-hop rules: trusted origins only, and cookies worked out for each address and taken from
+/// every answer.
+priv struct TalkHops {
+    jar: Jar
+    klms: std.url.Url
+    sso: std.url.Url
+    page: Option<std.url.Url>
+    ajax: bool
+}
+
+impl Hops for TalkHops {
+    fn headers(p: Self, method: http.Method, url: std.url.Url) -> Vec<(str, str)> {
+        let out: Vec<(str, str)> = []
+        if p.page is .Some(page) { out.push(("Referer", page.text.clone())) }
+        if method is .Post { out.push(("Origin", klms.link.origin(p.page ?? url.clone()))) }
+        if p.jar.header(url) is .Some(cookies) { out.push(("Cookie", cookies)) }
+        if p.ajax { out.push(("X-Requested-With", "XMLHttpRequest")) }
+        out
+    }
+    fn allow(p: Self, url: std.url.Url) fails { klms.Failure } { check_origin(p.klms, p.sso, url)? }
+    fn inspect(mut p: Self, url: std.url.Url, answer: Answer) fails { klms.Failure } {
+        for value in answer.headers.get_all("set-cookie") { p.jar.take(url, value)? }
+        if answer.status < 200 || answer.status >= 400 {
+            fail klms.Failure.new(.NetworkError, "KAIST SSO returned HTTP ${answer.status}")
+        }
+    }
+}
+
+/// `reference` against the sign-in server; only trusted origins pass.
+priv fn Talk.address(t: Talk, reference: str) -> std.url.Url fails { klms.Failure } {
+    let url = std.url.resolve(t.sso.text, reference) catch { _ => fail klms.Failure.new(.InternalError, "invalid SSO URL") }
+    check_origin(t.klms, t.sso, url)?
+    url
+}
+
+/// Sends one step. An AJAX step answers with data and may not redirect; any other moves the page.
+priv fn Talk.step(mut t: Talk, method: http.Method, reference: str, form: Option<Vec<(str, str)>>, ajax: bool) -> (std.url.Url, str)
+    needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    let body: Option<(str, Vec<u8>)> = match form {
+        .Some(fields) => .Some(("application/x-www-form-urlencoded", std.bytes.of_str(klms.link.form(fields)))),
+        .None => .None,
+    }
+    let ask = Ask {
+        method,
+        url: t.address(reference)?,
+        body,
+        max_redirects: if ajax { 0 } else { 8 },
+        strict: !ajax,
+        timeout_ms: t.timeout_ms,
+    }
+    let hops = TalkHops { jar: t.jar.clone(), klms: t.klms.clone(), sso: t.sso.clone(), page: t.page.clone(), ajax }
+    let landed: Result<Landed, Lost> = try { .Ok(follow(move ask, mut hops)?) } catch { e => .Err(e) }
+    t.jar = hops.jar.clone()
+    let at = match landed {
+        .Ok(at) => at,
+        .Err(lost) => fail talk_lost(lost),
+    }
+    defer Wire.done()
+    if !ajax { t.page = .Some(at.url.clone()) }
+    let too_big = klms.Failure.new(.LimitExceeded, "KAIST SSO response exceeded 1 MiB")
+    if at.length() is .Some(n) && n > MAX_PAGE { fail too_big }
+    let bytes = read_prefix(MAX_PAGE) catch {
+        e => fail klms.Failure.new(.NetworkError, "failed to read SSO response: ${why(e)}"),
+    }
+    if bytes.len() > MAX_PAGE { fail too_big }
+    (at.url.clone(), std.text.from_utf8_lossy(bytes))
+}
+
+priv fn talk_lost(lost: Lost) -> klms.Failure {
+    match lost {
+        .Transport { message } => klms.Failure.new(.NetworkError, "KAIST SSO request failed: $message"),
+        .Refused { failure } => failure.clone(),
+        .NoLocation => klms.protocol("KAIST SSO returned a redirect without Location"),
+        .BadLocation => klms.protocol("KAIST SSO returned an invalid redirect"),
+        .TooMany => klms.protocol("KAIST SSO exceeded the redirect limit"),
+    }
+}
+
+priv fn Talk.get(mut t: Talk, reference: str) -> (std.url.Url, str) needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    t.step(.Get, reference, .None, false)?
+}
+
+priv fn Talk.post(mut t: Talk, reference: str, form: Vec<(str, str)>) -> (std.url.Url, str)
+    needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    t.step(.Post, reference, .Some(form.clone()), false)?
+}
+
+priv fn Talk.ajax(mut t: Talk, reference: str, form: Vec<(str, str)>) -> std.json.Value
+    needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    let (_, body) = t.step(.Post, reference, .Some(form.clone()), true)?
+    std.json.Value.parse(body) catch { _ => fail klms.protocol("KAIST SSO returned invalid JSON") }
+}
+
+// ---- answers ----
+
+priv fn text_at(v: std.json.Value, key: str) -> Option<str> {
+    let found = v.get_view(key) ?? { return .None }
+    found.as_str()
+}
+
+priv fn has_key(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(_) }
+
+/// KAIST spells its result code many ways; an empty one means plain success.
+priv fn result_code(v: std.json.Value) -> str fails { klms.Failure } {
+    for key in ["result_code", "resultCode", "errorCode", "error_code", "code"] {
+        if text_at(v, key) is .Some(code) { return code }
+    }
+    if v.as_bool() ?? false { return "" }
+    if has_key(v, "result_data") { return "" }
+    if v.get_view("result") is .Some(ok) && (ok.as_bool() ?? false) { return "" }
+    let names: Vec<str> = []
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() { names.push(klms.text.quoted(keys[i])) }
+    }
+    fail klms.protocol("KAIST SSO response omitted its result code (fields: [${std.text.join(names, ", ")}])")
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Password, Code, Policy }
+
+@derive(Copy, Eq, Show)
+pub enum Next { Link, Device, SecondFactor }
+
+priv fn denied(move message: str, move hint: str) -> klms.Failure { klms.Failure.new(.AuthRequired, message).with_hint(hint) }
+
+/// What a result code means at this stage. An unknown one means the protocol changed.
+pub fn next_step(stage: Stage, code: str) -> Next fails { klms.Failure } {
+    let password = stage is .Password
+    let typed = stage is .Code
+    if code == "SS0001" || code == "SS0007" || code == "" && stage is .Policy { return .Link }
+    if code == "SS0099" { return .Device }
+    if password && code == "SS0098" { return .SecondFactor }
+    if !typed && klms.text.among(code, ["SS0004", "SS0005", "SS0006"]) {
+        fail klms.Failure.new(.AuthRequired, "KAIST requires a password update before this account can sign in")
+    }
+    if password && code == "EAU001" {
+        fail klms.Failure.new(.CredentialsRejected, "KAIST rejected the login identifier or password")
+    }
+    if password && klms.text.among(code, ["EAU005", "EAU006", "EAU007"]) {
+        fail denied("KAIST temporarily locked password login after repeated failures", "Wait for the lockout to expire, then retry.")
+    }
+    if typed && code == "E001" { fail klms.Failure.new(.CodeIncorrect, "The verification code is incorrect") }
+    if typed && code == "E002" { fail klms.Failure.new(.CodeExpired, "The verification code expired") }
+    if typed && code == "E003" { fail denied("Too many verification attempts", "Retry login to request a new code.") }
+    if code == "ES0017" || !typed && klms.text.among(code, ["EAU016", "EAU017", "EAU018"]) {
+        let what = match stage { .Password => "login", .Code => "verification", .Policy => "login policy" }
+        fail klms.protocol("KAIST rejected the $what transaction")
+    }
+    fail klms.protocol("KAIST SSO returned unknown result code ${klms.text.quoted(code)}")
+}
+
+/// True once an Easy Login request is approved, false while it waits.
+pub fn easy_approved(code: str) -> bool fails { klms.Failure } {
+    match code {
+        "" | "SS0001" => true,
+        "ESY020" => false,
+        "ESY021" => fail denied("Easy Login is temporarily blocked", "Wait and retry after the block expires."),
+        "ESY022" => fail denied("Easy Login is blocked for this account", "Use password login or contact KAIST support."),
+        "ESY023" => fail denied("Easy Login was cancelled", "Run `klms auth login --method easy` to start again."),
+        "ESY024" => fail denied("Easy Login verification did not match", "Start a new Easy Login request."),
+        "E004" => fail denied("Easy Login expired", "Start a new Easy Login request."),
+        other => fail klms.protocol("KAIST SSO returned unknown result code ${klms.text.quoted(other)}"),
+    }
+}
+
+// ---- steps ----
+
+/// Encrypts a step's JSON with the one-time key KAIST hands out. The site's own script passes a
+/// 256-bit key to a 128-bit cipher, which uses its first half; so does this.
+pub fn encrypt_step(login_key: str, json: str) -> str fails { klms.Failure } {
+    if login_key.len() < 96 { fail klms.protocol("KAIST SSO returned a malformed login key") }
+    let raw: Vec<u8> = []
+    let _ = raw.push_hex_decoded(login_key[0..96]) catch { _ => fail klms.protocol("KAIST SSO returned malformed hexadecimal data") }
+    let sealed = seed.encrypt_cbc_x923(raw[0..16], raw[32..48], json) catch {
+        _ => fail klms.protocol("KAIST SSO returned an invalid login key"),
+    }
+    std.enc.hex_str(sealed)
+}
+
+priv fn Talk.sealed_step(mut t: Talk, json: str, reference: str) -> std.json.Value
+    needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    let init = t.ajax("/auth/user/login/init", [])?
+    let key = text_at(init, "result_data") ?? text_at(init, "resultData") ?? fail klms.protocol("KAIST SSO login init omitted its key")
+    t.ajax(reference, [("user_data", encrypt_step(key, json)?)])?
+}
+
+@derive(std.Json)
+priv struct PasswordStep {
+    agt_id: str
+    device_cd: Vec<str>
+    linkUrl: str
+    login_id: str
+    login_pwd: str
+}
+
+@derive(std.Json)
+priv struct EasyStep {
+    agt_id: str
+    login_id: str
+}
+
+/// Opens the sign-in page, as a browser sent there by KLMS would.
+pub fn Talk.enter(mut t: Talk) needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    let target = t.klms.text.clone()
+    let query = klms.link.form([("agt_id", AGENT.clone()), ("agt_url", target.clone()), ("add_param_url", target)])
+    let _ = t.get("/auth/kaist/user/login/view?$query")?
+}
+
+pub fn Talk.password_step(mut t: Talk, user: str, password: std.Redacted<str>, devices: Vec<str>) -> Next
+    needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    let step = PasswordStep {
+        agt_id: AGENT.clone(),
+        device_cd: devices.clone(),
+        linkUrl: LINK.clone(),
+        login_id: user.clone(),
+        login_pwd: password.expose().to_owned(),
+    }
+    let answer = t.sealed_step(std.json.encode(step), "/auth/user/login/auth")?
+    next_step(.Password, result_code(answer)?)?
+}
+
+/// Has KAIST send its code to the person.
+pub fn Talk.send_code(mut t: Talk, factor: Factor) needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    let _ = t.post("/auth/kaist/user/login/second/view", [("user_gubun", "user"), ("linkUrl", LINK.clone())])?
+    let answer = t.ajax(match factor {
+        .Email => "/auth/kaist/user/login/second/ajaxSendMail",
+        .Sms => "/auth/kaist/user/login/second/ajaxSendSms",
+    }, [])?
+    match result_code(answer)? {
+        "SS0001" => (),
+        "ES0003" => fail denied("KAIST has no usable destination for that verification method", "Retry with the other `--second-factor` value."),
+        "ES0018" => fail denied("KAIST verification requests are temporarily limited", "Wait, then retry login."),
+        "EMS_FAIL" | "UMS_FAIL" | "EMS_ERR_CONNECT" | "UMS_ERR_CONNECT" =>
+            fail klms.Failure.new(.NetworkError, "KAIST could not deliver the verification code"),
+        other => fail klms.protocol("KAIST returned unknown verification-send code ${klms.text.quoted(other)}"),
+    }
+}
+
+pub fn check_code(code: str) fails { klms.Failure } {
+    if code.len() != 6 || !klms.text.all_digits(code) { fail klms.usage("verification code must contain exactly six digits") }
+}
+
+/// Hands KAIST the typed code. Only a failure of this call leaves the code usable.
+pub fn Talk.try_code(mut t: Talk, code: str) -> std.json.Value needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    check_code(code)?
+    t.ajax("/auth/kaist/user/login/second/ajaxValidCrtfcNo", [("crtfc_no", code.clone())])?
+}
+
+pub fn Talk.finish_code(mut t: Talk, answer: std.json.Value) needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    t.finish(next_step(.Code, result_code(answer)?)?)?
+}
+
+/// The Easy Login number to compare with the phone.
+pub fn easy_number(page: str) -> Option<str> {
+    let root = klms.Dom.read(page) catch { _ => return .None }
+    for e in root.all(0, ".auth_number .sr-only") {
+        if short_number(root.raw_text(e)) is .Some(n) { return .Some(n) }
+    }
+    let shown = ""
+    for e in root.all(0, ".auth_number .nember_wrap span") { shown.push(root.raw_text(e)) }
+    short_number(shown)
+}
+
+priv fn short_number(s: str) -> Option<str> {
+    let digits = ""
+    for c in s.chars() { if c >= '0' && c <= '9' { digits.push_char(c) } }
+    if digits == "" || digits.len() > 8 { .None } else { .Some(digits) }
+}
+
+/// Easy Login: the person approves the request in the KAIST app while this waits.
+pub fn Talk.easy(mut t: Talk, user: str, devices: Vec<str>) -> Next
+    needs { Wire, Prompt, std.sys.Clock } fails { klms.Failure } {
+    let init = t.sealed_step(std.json.encode(EasyStep { agt_id: AGENT.clone(), login_id: user.clone() }), "/auth/twofactor/mfa/init")?
+    let code = result_code(init)?
+    if code == "ESY008" { fail denied("Easy Login is not registered for this account", "Use `klms auth login --method password`.") }
+    if code != "" && code != "SS0001" { fail klms.protocol("KAIST returned unknown Easy Login init code ${klms.text.quoted(code)}") }
+    let (_, page) = t.post("/auth/twofactor/mfa/login2Factor", [("linkUrl", LINK.clone())])?
+    let number = easy_number(page)
+    for key in ["display_code", "displayCode", "auth_no", "authNo"] {
+        if number is .None { number = text_at(init, key) }
+    }
+    Prompt.tell(match number {
+        .Some(n) => "Approve Easy Login in the KAIST app. Confirmation code: $n",
+        .None => "Approve the Easy Login request in the KAIST app within three minutes.",
+    })
+    t.await_approval()?
+    let known = devices.clone()
+    known.append_cloned(t.jar.known_devices())
+    let answer = t.ajax("/auth/kaist/user/login/check/policy", [("device", d.clone()) for d in known])?
+    next_step(.Policy, result_code(answer)?)?
+}
+
+priv fn Talk.await_approval(mut t: Talk) needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    for _ in 0..EASY_POLLS {
+        let answer = t.ajax("/auth/twofactor/mfa/auth", [])?
+        if easy_approved(result_code(answer)?)? { return }
+        std.sys.Clock.sleep(std.time.seconds(EASY_WAIT_SECONDS))
+    }
+    fail denied("Easy Login timed out", "Run `klms auth login --method easy` to start again.")
+}
+
+/// Turns an accepted sign-in into a KLMS session.
+pub fn Talk.finish(mut t: Talk, next: Next) needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    if next is .Device { t.register_device()? } else { t.link()? }
+}
+
+priv fn Talk.link(mut t: Talk) needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    let origin = klms.link.origin(t.klms)
+    let form: Vec<(str, str)> = [("agt_id", AGENT.clone()), ("agt_url", origin.clone()), ("add_param_url", "$origin/"), ("linkUrl", LINK.clone())]
+    let (url, page) = t.post("/auth/user/login/link", form)?
+    if klms.link.same_origin(url, t.klms) { return }
+    if url.path != "/auth/user/login/link" {
+        fail klms.protocol("KAIST SSO link ended at ${url.host}${url.path} instead of KLMS")
+    }
+    let (action, fields) = handoff(page, url, t.klms)?
+    let (landed, _) = t.post(action, fields)?
+    if !klms.link.same_origin(landed, t.klms) { fail klms.protocol("KAIST SSO handoff did not establish a KLMS session") }
+}
+
+/// The form on KAIST's last page that carries the sign-in over to KLMS.
+pub fn handoff(page: str, at: std.url.Url, klms_at: std.url.Url) -> (str, Vec<(str, str)>) fails { klms.Failure } {
+    let root = klms.Dom.read(page)?
+    for form in root.all(0, "form[action]") {
+        let .Some(action) = klms.link.web(at, root.attr(form, "action") ?? "") else { continue }
+        if !klms.link.same_origin(action, klms_at) { continue }
+        let fields: Vec<(str, str)> = []
+        for input in root.all(form, "input[name]") {
+            let name = root.attr(input, "name") ?? ""
+            let value = root.attr(input, "value") ?? ""
+            if field_name(name) && value.len() <= 16_384 && fields.len() < 32 { fields.push((name, value)) }
+        }
+        if fields.len() == 0 { fail klms.protocol("KAIST SSO handoff form contained no fields") }
+        return (action.text.clone(), fields)
+    }
+    fail klms.protocol("KAIST SSO link page omitted its KLMS handoff form")
+}
+
+priv fn field_name(s: str) -> bool {
+    for c in s.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') { return false }
+    }
+    s != "" && s.len() <= 128
+}
+
+priv const REGISTER: str = "/auth/kaist/user/device/ajaxRegist"
+priv const REGISTERED: str = "/auth/kaist/user/device/login"
+
+/// Every `/auth/…` path in a piece of script or an attribute.
+priv fn auth_paths(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = s.clone()
+    while klms.text.cut(rest, "/auth/") is .Some((_, more)) {
+        let end: u64 = 0
+        while end < more.len() && !path_ends_at(more.byte(end)) { end += 1 }
+        let path = "/auth/${more[0..end]}"
+        while path.ends_with(";") || path.ends_with(",") { path = path[0..path.len() - 1].clone() }
+        out.push(path)
+        rest = more[end..].clone()
+    }
+    out
+}
+
+priv fn path_ends_at(b: u8) -> bool {
+    b <= 32 || b == '\'' || b == '"' || b == '`' || b == '<' || b == '>' || b == ')' || b == '}' || b == ']'
+}
+
+/// Whether the device page still offers the two actions this program uses. Checked before either.
+pub fn offers_registration(page: str) -> bool fails { klms.Failure } {
+    let root = klms.Dom.read(page)?
+    let paths: Vec<str> = []
+    for e in root.all(0, "button[onclick], a[href]") {
+        for name in ["onclick", "href"] {
+            let found = auth_paths(root.attr(e, name) ?? "")
+            if found.len() > 0 { paths.push(found[0].clone()) }
+        }
+    }
+    for e in root.all(0, "script:not([src])") { paths.append_cloned(auth_paths(root.raw_text(e))) }
+    paths.any({ p => p == REGISTER }) && paths.any({ p => p == REGISTERED })
+}
+
+priv fn Talk.register_device(mut t: Talk) needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    let (_, page) = t.get("/auth/kaist/user/device/view")?
+    if !offers_registration(page)? { fail klms.protocol("KAIST device-registration page omitted its expected actions") }
+    let answer = t.ajax(REGISTER, [])?
+    let code = result_code(answer)?
+    if code != "" && code != "SS0001" {
+        fail klms.protocol("KAIST returned unknown device-registration code ${klms.text.quoted(code)}")
+    }
+    let id = text_at(answer, "device_cd") ?? text_at(answer, "deviceCd") ?? fail klms.protocol("KAIST device registration omitted its identifier")
+    t.jar.add_device(id)?
+    let (url, _) = t.get(REGISTERED)?
+    if klms.link.same_origin(url, t.klms) { return }
+    if url.path == "/auth/user/login/link" { return t.link()? }
+    fail klms.protocol("KAIST device completion ended at ${url.host}${url.path}")
+}

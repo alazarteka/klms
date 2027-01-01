@@ -1,0 +1,15 @@
+/// The person signing in. A terminal, a window or a test each answer in their own way.
+namespace klms.live
+
+pub service Prompt {
+    /// Whether anyone can answer a question here.
+    fn is_there() -> bool
+    fn identifier() -> str fails { klms.Failure }
+    fn password() -> std.Redacted<str> fails { klms.Failure }
+    /// The six-digit code KAIST sent over `channel`.
+    fn code(channel: str) -> str fails { klms.Failure }
+    /// Something the person must see to carry on.
+    fn tell(line: str)
+    /// Progress worth showing when there is room for it.
+    fn note(line: str)
+}

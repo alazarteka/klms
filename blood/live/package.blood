@@ -1,0 +1,10 @@
+Package {
+    name: "klms.live"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "klms", source: .Workspace, caps: [] }
+        Dep { name: "seed", source: .Workspace, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

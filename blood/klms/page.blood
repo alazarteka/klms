@@ -214,3 +214,19 @@ pub fn without_markup(move text: str) -> str {
     }
     if found { klms.text.squash(text) } else { text }
 }
+
+/// The key a page hands its own scripts for Moodle's data calls.
+pub fn session_key(page: str) -> str fails { klms.Failure } {
+    for marker in ["\"sesskey\":\"", "\"sesskey\": \"", "sesskey="] {
+        let (_, rest) = klms.text.cut(page, marker) ?? { continue }
+        let end: u64 = 0
+        while end < rest.len() && std.text.is_ascii_alnum(rest.byte(end)) { end += 1 }
+        if end > 0 { return rest[0..end].clone() }
+    }
+    let dom = klms.Dom.read(page)?
+    if dom.first(0, "input[name=sesskey]") is .Some(id) {
+        let value = dom.attr(id, "value") ?? ""
+        if value != "" { return value }
+    }
+    fail klms.shape("authenticated page did not expose a Moodle sesskey")
+}

@@ -1,0 +1,457 @@
+/// Signing in, out, and forgetting: the decisions around the KAIST conversation, and everything it
+/// leaves on this computer.
+namespace klms.live
+
+/// What the person asked for. Anything left out comes from the remembered login.
+pub struct Wish {
+    pub user: Option<str> = .None
+    pub method: Option<Method> = .None
+    pub factor: Option<Factor> = .None
+    pub remember_password: bool = false
+    pub insecure_storage: bool = false
+    /// A code KAIST sent during an earlier run.
+    pub code: Option<str> = .None
+    /// Stop after the code was sent instead of asking for it.
+    pub defer_code: bool = false
+}
+
+/// Where a sign-in happens.
+pub struct Desk {
+    pub site: std.url.Url
+    pub sso: std.url.Url
+    pub timeout_ms: u64
+    pub places: Places
+    pub vaults: Vaults
+}
+
+pub fn Desk.at(site: std.url.Url, timeout_ms: u64) -> Desk needs { std.sys.Env } fails { klms.Failure } {
+    let places = Places.from_env()?
+    Desk { site: site.clone(), sso: sso_for(site), timeout_ms, vaults: Vaults.here(places), places }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SignedIn {
+    pub method: str
+    pub second_factor: Option<str>
+    pub user: str
+    pub session_path: str
+    pub cookie_count: u64
+    pub device_count: u64
+    pub password_backend: Option<str>
+}
+
+// ---- signing in ----
+
+priv struct Plan {
+    method: Method
+    factor: Option<Factor>
+    user: Option<str>
+    remembered: Option<Identity>
+}
+
+priv fn plan(desk: Desk, wish: Wish) -> Plan needs { Prompt, std.sys.Fs } fails { klms.Failure } {
+    let remembered = load_identity(desk.places.identity())?
+    let (old_method, old_factor, old_user): (Option<Method>, Option<Factor>, Option<str>) = match remembered {
+        .Some(r) => (.Some(r.method), r.factor, .Some(r.username.clone())),
+        .None => (.None, .None, .None),
+    }
+    let method = wish.method ?? old_method ?? .Easy
+    let by_password = method is .Password
+    if wish.factor is .Some(_) && !by_password { fail klms.usage("--second-factor applies only to password login") }
+    if wish.remember_password && !by_password {
+        fail klms.usage("--remember-password applies only to password login (Easy Login has no password)")
+    }
+    let there = Prompt.is_there()
+    if wish.remember_password && !there {
+        fail klms.usage("--remember-password needs a terminal to read the password; run it once from an interactive shell")
+    }
+    if !by_password && !there {
+        fail denied(
+            "Easy Login needs you to approve a request in the KAIST app, so it cannot run without a terminal",
+            "Use `klms auth login --method password --second-factor email`; after one interactive `klms auth login --method password --remember-password`, that works non-interactively in two steps (the first prints CODE_REQUIRED, then `klms auth login --code CODE`).",
+        )
+    }
+    let factor: Option<Factor> = if by_password { .Some(wish.factor ?? old_factor ?? .Email) } else { .None }
+    let user: Option<str> = if wish.user is .Some(u) { .Some(u.clone()) } else { old_user }
+    if user is .Some(u) { check_username(u)? }
+    if user is .None && !there {
+        fail klms.usage("no KAIST ID is remembered; pass `--user ID` (an interactive login also remembers it)")
+    }
+    Plan { method, factor, user, remembered }
+}
+
+/// The password kept for this account, if any. With someone there, an unreadable vault is only a
+/// warning: they can type it.
+priv fn kept_password(desk: Desk, p: Plan, mut warnings: Vec<str>) -> Option<std.Redacted<str>>
+    needs { Prompt, std.sys.Fs, std.sys.Process } fails { klms.Failure } {
+    let .Some(who) = p.remembered else { return .None }
+    let .Some(name) = who.vault else { return .None }
+    if who.username != (p.user ?? "") { return .None }
+    try { desk.vaults.open(name)?.lookup(who.username)? } catch {
+        f => {
+            if !Prompt.is_there() { fail f }
+            warnings.push("could not read the stored password (${f.message}); asking for it instead")
+            .None
+        },
+    }
+}
+
+/// KAIST refused the kept password. Every later sign-in without a person would send it again, and
+/// KAIST locks accounts after repeated failures, so it stops being named even when it cannot be
+/// deleted now.
+priv fn drop_refused(desk: Desk, remembered: Option<Identity>, move refused: klms.Failure, move warnings: Vec<str>) -> klms.Failure
+    needs { std.sys.Fs, std.sys.Process } {
+    let removed = true
+    if remembered is .Some(who) {
+        if who.vault is .Some(name) {
+            try { desk.vaults.open(name)?.clear(who.username)? } catch {
+                f => {
+                    removed = false
+                    warnings.push("could not remove the rejected password from the $name backend: ${f.message}; retry `klms auth forget` when it is available")
+                },
+            }
+        }
+        save_identity(desk.places.identity(), Identity { vault: .None, ..who.clone() }) catch {
+            f => warnings.push("could not update the remembered login: ${f.message}"),
+        }
+    }
+    let what = if removed { "The stored password was removed." } else {
+        "The stored password is no longer used but could not be deleted; run `klms auth forget`."
+    }
+    with_warnings(refused.with_hint("$what Store the current one from a terminal with `klms auth login --method password --remember-password`."), warnings)
+}
+
+/// Remembers an accepted login, and its password when asked. Every problem is a warning, because
+/// the sign-in itself already worked. Returns what was saved and whether the password was.
+priv fn remember(desk: Desk, old: Option<Identity>, move who: Identity, keep: Option<(Vault, std.Redacted<str>)>, mut warnings: Vec<str>) -> (Identity, bool)
+    needs { std.sys.Fs, std.sys.Process } {
+    if old is .Some(o) {
+        if o.username == who.username {
+            if who.factor is .None { who.factor = o.factor }
+            who.vault = o.vault.clone()
+        } else if o.vault is .Some(name) {
+            // A different account: its password must not linger.
+            try { desk.vaults.open(name)?.clear(o.username)? } catch {
+                f => warnings.push("could not remove the stored password of ${o.username}: ${f.message}"),
+            }
+        }
+    }
+    let kept = false
+    if keep is .Some((vault, password)) { kept = keep_password(desk, mut who, vault, password, mut warnings) }
+    save_identity(desk.places.identity(), who) catch {
+        f => {
+            warnings.push("could not remember the login: ${f.message}")
+            if kept && keep is .Some((vault, _)) {
+                vault.clear(who.username) catch {
+                    g => warnings.push("could not roll back the stored password: ${g.message}; retry `klms auth forget` when the backend is available"),
+                }
+                who.vault = .None
+                kept = false
+            }
+        },
+    }
+    (who, kept)
+}
+
+priv fn keep_password(desk: Desk, mut who: Identity, vault: Vault, password: std.Redacted<str>, mut warnings: Vec<str>) -> bool
+    needs { std.sys.Fs, std.sys.Process } {
+    let old = who.vault.clone()
+    let stored = try vault.store(who.username, password.expose())
+    match stored {
+        .Ok(_) => {
+            if old is .Some(name) && name != vault.name() {
+                try { desk.vaults.open(name)?.clear(who.username)? } catch {
+                    f => warnings.push("could not remove the previous password from the $name backend: ${f.message}; retry `klms auth forget` when it is available"),
+                }
+            }
+            who.vault = .Some(vault.name())
+            true
+        },
+        .Err(f) => {
+            warnings.push("could not remember the password: ${f.message}")
+            who.vault = .None
+            // What was kept before is stale now: never keep using it.
+            if old is .Some(name) {
+                let note = try {
+                    desk.vaults.open(name)?.clear(who.username)?
+                    "the previously remembered password was removed"
+                } catch {
+                    g => "the previously remembered password is no longer used but could not be removed from the $name backend: ${g.message}",
+                }
+                warnings.push(note)
+            }
+            false
+        },
+    }
+}
+
+priv fn saved_where(v: Vault) -> str {
+    match v {
+        .Keychain { .. } => "Password saved to the macOS Keychain.",
+        .Keyring { .. } => "Password saved to the Secret Service keyring.",
+        .Plain { path } => "Password saved in plaintext at $path (0600).",
+    }
+}
+
+/// Writes the session of a finished conversation.
+priv fn settle(desk: Desk, talk: Talk, before: Vec<str>, who: Identity, move warnings: Vec<str>) -> klms.Done<SignedIn>
+    needs { std.sys.Fs, std.sys.Clock } fails { klms.Failure } {
+    let cookies = talk.jar.of_site(desk.site)
+    if cookies.len() == 0 { fail with_warnings(klms.protocol("KAIST SSO did not establish a KLMS session"), warnings) }
+    let devices = before.clone()
+    devices.append_cloned(talk.jar.known_devices())
+    devices = sorted_once(devices)
+    let path = desk.places.session()
+    save_session(path, desk.site, cookies, devices) catch { f => fail with_warnings(f, warnings) }
+    let _ = klms.live.disk.forget(desk.places.pending(), "pending login", mut warnings)
+    let second_factor: Option<str> = match who.factor {
+        .Some(f) if who.method is .Password => .Some(f.name()),
+        _ => .None,
+    }
+    let data = SignedIn {
+        method: who.method.name(),
+        second_factor,
+        user: who.username.clone(),
+        session_path: path,
+        cookie_count: cookies.len(),
+        device_count: devices.len(),
+        password_backend: who.vault.clone(),
+    }
+    klms.Done { data, warnings }
+}
+
+/// Signs in, or finishes a sign-in whose code an earlier run asked for.
+pub fn sign_in(desk: Desk, wish: Wish) -> klms.Done<SignedIn>
+    needs { Wire, Prompt, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { klms.Failure } {
+    if wish.code is .Some(code) { return resume(desk, code)? }
+    let p = plan(desk, wish)?
+    let by_password = p.method is .Password
+    let warnings: Vec<str> = []
+    // Refuse before any request when there is nowhere to keep a password.
+    let vault: Option<Vault> = if wish.remember_password { .Some(desk.vaults.choose(wish.insecure_storage)?) } else { .None }
+    let kept: Option<std.Redacted<str>> = if by_password && !wish.remember_password { kept_password(desk, p, mut warnings)? } else { .None }
+    if by_password && kept is .None && !Prompt.is_there() {
+        fail denied(
+            "no stored password for ${p.user ?? "ID"}, and there is no terminal to ask for one",
+            "Store it once from an interactive shell with `klms auth login --method password --remember-password` (add `--insecure-storage` where there is no OS keyring).",
+        )
+    }
+    if p.user is .Some(u) { Prompt.note("Signing in as $u (${p.method.name()})") }
+    let before: Vec<str> = match try load_session(desk.places.session(), desk.site) { .Ok(.Some(s)) => s.devices.clone(), _ => [] }
+
+    let talk = Talk.start(desk.site, desk.sso, desk.timeout_ms)?
+    talk.enter()?
+    let user = match p.user {
+        .Some(u) => u.clone(),
+        .None => {
+            let typed = Prompt.identifier()?
+            check_username(typed)?
+            typed
+        },
+    }
+    let who = Identity { username: user.clone(), method: p.method, factor: p.factor, vault: .None }
+    if !by_password {
+        talk.finish(talk.easy(user, before)?)?
+        let (saved, _) = remember(desk, p.remembered, who, .None, mut warnings)
+        return settle(desk, talk, before, saved, move warnings)?
+    }
+    let password = match kept { .Some(k) => k.clone(), .None => Prompt.password()? }
+    if password.expose().len() == 0 { fail klms.usage("password cannot be empty") }
+    let next = talk.password_step(user, password, before) catch {
+        f => if kept is .Some(_) && f.code is .CredentialsRejected { fail drop_refused(desk, p.remembered, f, warnings) } else { fail f },
+    }
+    let factor = p.factor ?? .Email
+    let waiting = false
+    if next is .SecondFactor {
+        talk.send_code(factor)?
+        if wish.defer_code { waiting = true } else {
+            Prompt.tell("KAIST sent a verification code. It expires in three minutes.")
+            let answer = talk.try_code(Prompt.code(match factor { .Email => "email", .Sms => "SMS" })?)?
+            talk.finish_code(answer)?
+        }
+    } else {
+        talk.finish(next)?
+    }
+    // KAIST accepted the password, even if it still wants a code, so it is safe to remember now.
+    let keep: Option<(Vault, std.Redacted<str>)> = match vault { .Some(v) => .Some((v.clone(), password.clone())), .None => .None }
+    let (saved, stored) = remember(desk, p.remembered, who, keep, mut warnings)
+    if waiting { fail with_warnings(hold(desk, talk, user, factor, before, warnings)?, warnings) }
+    let done = settle(desk, talk, before, saved, move warnings)?
+    if stored && vault is .Some(v) { Prompt.note(saved_where(v)) }
+    done
+}
+
+@derive(std.Json)
+priv struct CodeDetails {
+    channel: str
+    expires_at: u64
+    resume: str
+}
+
+/// Saves a conversation that waits for its code, and words the failure that says so.
+priv fn hold(desk: Desk, talk: Talk, user: str, factor: Factor, before: Vec<str>, warnings: Vec<str>) -> klms.Failure
+    needs { std.sys.Fs, std.sys.Clock } fails { klms.Failure } {
+    let document_url: Option<str> = match talk.page { .Some(page) => .Some(page.text.clone()), .None => .None }
+    let waiting = Pending {
+        version: 1,
+        klms_origin: full_origin(desk.site),
+        username: user.clone(),
+        second_factor: factor.name(),
+        expires_at: pending_deadline(),
+        document_url,
+        previous_devices: before.clone(),
+        jar: talk.jar.clone(),
+    }
+    save_pending(desk.places.pending(), waiting) catch { f => fail with_warnings(f, warnings) }
+    code_required(factor, waiting.expires_at)
+}
+
+priv fn code_required(factor: Factor, expires_at: u64) -> klms.Failure {
+    klms.Failure.new(.CodeRequired, "KAIST sent a verification code by ${factor.name()}; enter it to finish signing in")
+        .with_hint("Run `klms auth login --code CODE` with the six-digit code before the pending login expires.")
+        .with_details(std.json.encode(CodeDetails { channel: factor.name(), expires_at, resume: "klms auth login --code CODE" }))
+}
+
+priv fn resume(desk: Desk, code: str) -> klms.Done<SignedIn>
+    needs { Wire, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { klms.Failure } {
+    check_code(code)?
+    let path = desk.places.pending()
+    let held = load_pending(path, desk.site)?
+    let warnings: Vec<str> = []
+    // Once KAIST has answered, the code is used up whether or not it was right. Without an answer
+    // the same one can be tried again.
+    let talk = pick_up(desk, held) catch { f => fail used_up(path, f, mut warnings) }
+    let answer = talk.try_code(code) catch { f => if f.code is .NetworkError { fail f } else { fail used_up(path, f, mut warnings) } }
+    talk.finish_code(answer) catch { f => fail used_up(path, f, mut warnings) }
+    let _ = klms.live.disk.forget(path, "pending login", mut warnings)
+    let old: Option<Identity> = match try load_identity(desk.places.identity()) { .Ok(found) => found.clone(), .Err(_) => .None }
+    let who = Identity { username: held.username.clone(), method: .Password, factor: Factor.parse(held.second_factor), vault: .None }
+    let (saved, _) = remember(desk, old, who, .None, mut warnings)
+    settle(desk, talk, held.previous_devices, saved, move warnings)?
+}
+
+priv fn used_up(path: str, f: klms.Failure, mut warnings: Vec<str>) -> klms.Failure needs { std.sys.Fs } {
+    let _ = klms.live.disk.forget(path, "pending login", mut warnings)
+    with_warnings(f.clone(), warnings)
+}
+
+priv fn pick_up(desk: Desk, held: Pending) -> Talk fails { klms.Failure } {
+    let talk = Talk.start(desk.site, desk.sso, desk.timeout_ms)?
+    if !held.jar.is_sound() { fail klms.config("saved login state contains an invalid cookie") }
+    talk.jar = held.jar.clone()
+    if held.document_url is .Some(page) {
+        let url = std.url.parse(page) catch { _ => fail klms.config("saved login state has an invalid document URL") }
+        check_origin(talk.klms, talk.sso, url)?
+        talk.page = .Some(url)
+    }
+    talk
+}
+
+// ---- leaving ----
+
+@derive(std.Json, Eq, Show)
+pub struct SignedOut {
+    pub session_path: str
+    pub removed: bool
+    pub pending_removed: bool
+    pub cleanup_complete: bool
+}
+
+/// Removes the saved session. The remembered login stays.
+pub fn sign_out(places: Places) -> klms.Done<SignedOut> needs { std.sys.Fs } {
+    let warnings: Vec<str> = []
+    let path = places.session()
+    let removed = klms.live.disk.forget(path, "KLMS session", mut warnings)
+    let pending_removed = klms.live.disk.forget(places.pending(), "pending login", mut warnings)
+    klms.Done { data: SignedOut { session_path: path, removed, pending_removed, cleanup_complete: warnings.len() == 0 }, warnings }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Forgotten {
+    pub login_removed: bool
+    pub password_removed: bool
+    pub password_backend: Option<str>
+    /// For each place a password could be: whether one was removed, or null when that is unknown.
+    pub password_backends: std.Map<str, Option<bool>>
+    pub password_cleanup_complete: bool
+    pub pending_removed: bool
+}
+
+/// Removes the remembered login and every password this program ever stored here.
+pub fn forget(desk: Desk) -> klms.Done<Forgotten> needs { std.sys.Fs, std.sys.Process } {
+    let warnings: Vec<str> = []
+    let found: Option<Identity> = load_identity(desk.places.identity()) catch {
+        f => {
+            warnings.push("remembered identity was unreadable: ${f.message}")
+            .None
+        },
+    }
+    let recorded: Option<str> = match found { .Some(who) => who.vault.clone(), .None => .None }
+    let names: Vec<str> = ["plaintext-file"]
+    // Every keyring here is purged, including accounts the remembered login does not name.
+    if desk.vaults.mac || (std.sys.Fs.exists(desk.vaults.security) ?? false) { names.push("keychain") }
+    if desk.vaults.secret_tool() is .Some(_) { names.push("secret-service") }
+    if recorded is .Some(name) { names.push(name.clone()) }
+
+    let outcome: std.Map<str, Option<bool>> = std.Map.new()
+    let hopeless = false
+    let recorded_done = true
+    let (all_done, any_removed) = (true, false)
+    let first_removed: Option<str> = .None
+    for name in sorted_once(names) {
+        let gone: Option<bool> = if name == "plaintext-file" {
+            let problems = warnings.len()
+            let removed = klms.live.disk.forget(desk.places.credentials(), "credentials file", mut warnings)
+            if warnings.len() == problems { .Some(removed) } else { .None }
+        } else {
+            purge(desk, name, mut warnings)
+        }
+        let is_recorded = (recorded ?? "") == name
+        match gone {
+            .Some(true) => {
+                any_removed = true
+                if first_removed is .None { first_removed = .Some(name.clone()) }
+            },
+            .Some(false) => (),
+            .None => {
+                all_done = false
+                if is_recorded {
+                    recorded_done = false
+                    hopeless = desk.vaults.by_hand(name) is .Some(_)
+                }
+            },
+        }
+        outcome.insert(name.clone(), gone)
+    }
+    // Keep naming a vault that fails only for now, so a later `forget` tries it again. One that can
+    // never be opened here would pin the file forever.
+    let identity = desk.places.identity()
+    let login_removed = if hopeless || recorded_done {
+        klms.live.disk.forget(identity, "remembered login", mut warnings)
+    } else {
+        klms.live.disk.sweep(identity, "remembered login", mut warnings)
+        false
+    }
+    let pending_removed = klms.live.disk.forget(desk.places.pending(), "pending login", mut warnings)
+    let data = Forgotten {
+        login_removed,
+        password_removed: all_done && any_removed,
+        password_backend: if recorded is .Some(_) { recorded } else { first_removed },
+        password_backends: outcome,
+        password_cleanup_complete: all_done,
+        pending_removed,
+    }
+    klms.Done { data, warnings }
+}
+
+priv fn purge(desk: Desk, name: str, mut warnings: Vec<str>) -> Option<bool> needs { std.sys.Fs, std.sys.Process } {
+    try { .Some(desk.vaults.open(name)?.clear_all()?) } catch {
+        f => {
+            warnings.push(match desk.vaults.by_hand(name) {
+                .Some(advice) => "cannot purge $name passwords on this machine: ${f.message}; passwords may remain there; $advice",
+                .None => "could not purge $name passwords: ${f.message}; passwords may remain there; retry `klms auth forget` when the backend is available",
+            })
+            .None
+        },
+    }
+}

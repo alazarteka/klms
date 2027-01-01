@@ -1,0 +1,148 @@
+/// The cookies and trusted-device identifiers collected during one sign-in.
+namespace klms.live
+
+priv const TOKEN_MARKS: str = "!#$$%&'*+-.^_`|~"
+
+/// Whether `name` is an HTTP token.
+priv fn valid_name(name: str) -> bool {
+    if name.len() == 0 { return false }
+    for b in std.bytes.of_str(name) {
+        let plain = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+        if !plain && std.bytes.find_byte(TOKEN_MARKS, 0, TOKEN_MARKS.len(), b) == TOKEN_MARKS.len() { return false }
+    }
+    true
+}
+
+/// A cookie is kept when nothing in it could break out of a `Cookie` header. An empty value never
+/// passes: that is how a server deletes one.
+pub fn valid_cookie(name: str, value: str) -> bool {
+    if !valid_name(name) || value.len() == 0 || value.len() > 4096 { return false }
+    for b in std.bytes.of_str(value) {
+        if b < 32 || b >= 127 || b == ';' { return false }
+    }
+    true
+}
+
+@derive(std.Json, Eq)
+pub struct Cookie {
+    pub name: str
+    pub value: str
+    pub domain: str
+    pub path: str
+    pub secure: bool
+    /// Origin of the answer that set it.
+    pub source_origin: str
+}
+
+/// A cookie as saved for later runs.
+@derive(std.Json, Eq)
+pub struct SavedCookie {
+    pub name: str
+    pub value: str
+}
+
+@derive(std.Json, Eq)
+pub struct Jar {
+    pub cookies: Vec<Cookie>
+    pub devices: Vec<str>
+}
+
+pub fn Jar.new() -> Jar { Jar { cookies: [], devices: [] } }
+
+priv fn in_domain(host: str, domain: str) -> bool { host == domain || host.ends_with(".$domain") }
+
+priv fn default_path(path: str) -> str {
+    match klms.text.rcut(path, "/") {
+        .Some((dir, _)) => if dir == "" { "/" } else { dir },
+        .None => "/",
+    }
+}
+
+/// Takes in one `Set-Cookie` value from `url`.
+pub fn Jar.take(mut jar: Jar, url: std.url.Url, header: str) fails { klms.Failure } {
+    let parts: Vec<str> = [p.clone() for p in header.split(";")]
+    let (name, value) = klms.text.cut(parts[0], "=") ?? fail klms.protocol("SSO returned a malformed cookie")
+    let remove = value == ""
+    if !(if remove { valid_name(name) } else { valid_cookie(name, value) }) { fail klms.protocol("SSO returned an unsafe cookie") }
+    let domain = url.host.clone()
+    let path = default_path(url.path)
+    let secure = false
+    for i in 1..parts.len() {
+        let attribute = klms.text.trim(parts[i])
+        let (key, setting) = klms.text.cut(attribute, "=") ?? (attribute, "")
+        let key = klms.text.lower(key)
+        if key == "domain" {
+            let wanted = klms.text.lower(setting)
+            while wanted.starts_with(".") { wanted = wanted[1..].clone() }
+            if wanted == "" || !in_domain(url.host, wanted) {
+                fail klms.protocol("SSO attempted to set a cookie for an unrelated domain")
+            }
+            domain = wanted
+        } else if key == "path" && setting.starts_with("/") {
+            path = setting
+        } else if key == "secure" {
+            secure = true
+        } else if key == "max-age" {
+            let age = std.num.parse_i64(setting) catch { _ => 1 }
+            if age <= 0 { remove = true }
+        }
+    }
+    jar.cookies = [c.clone() for c in jar.cookies if !(c.name == name && c.domain == domain && c.path == path)]
+    if !remove {
+        jar.cookies.push(Cookie { name, value, domain, path, secure, source_origin: klms.link.origin(url) })
+    }
+}
+
+/// Re-checks a jar read from disk before any of it is sent anywhere.
+pub fn Jar.is_sound(jar: Jar) -> bool {
+    for c in jar.cookies {
+        let odd = c.domain == "" || c.domain.contains(";") || klms.text.squash(c.domain) != c.domain || c.domain.contains(" ")
+        if !valid_cookie(c.name, c.value) || odd || !c.path.starts_with("/") { return false }
+        let _ = std.url.parse(c.source_origin) catch { _ => return false }
+    }
+    jar.devices.all({ d => valid_cookie("device", d) })
+}
+
+priv fn Cookie.goes_to(c: Cookie, url: std.url.Url) -> bool {
+    let base = if c.path.ends_with("/") { c.path.clone() } else { "${c.path}/" }
+    in_domain(url.host, c.domain) && (url.path == c.path || url.path.starts_with(base)) && (!c.secure || url.scheme == "https")
+}
+
+/// The `Cookie` header for a request to `url`.
+pub fn Jar.header(jar: Jar, url: std.url.Url) -> Option<str> {
+    let fits = ["${c.name}=${c.value}" for c in jar.cookies if c.goes_to(url)]
+    if fits.len() == 0 { .None } else { .Some(std.text.join(fits, "; ")) }
+}
+
+/// The cookies KLMS itself set: the only ones ever saved.
+pub fn Jar.of_site(jar: Jar, site: std.url.Url) -> Vec<SavedCookie> {
+    let origin = klms.link.origin(site)
+    let out: Vec<SavedCookie> = []
+    for c in jar.cookies {
+        let keep = c.source_origin == origin && c.path == "/" && (!c.secure || site.scheme == "https")
+        if keep && !out.any({ s => s.name == c.name }) { out.push(SavedCookie { name: c.name.clone(), value: c.value.clone() }) }
+    }
+    out.sort_by({ a, b => a.name.cmp(b.name) })
+    out
+}
+
+/// Every trusted-device identifier seen, sorted, each once.
+pub fn Jar.known_devices(jar: Jar) -> Vec<str> {
+    let all = jar.devices.clone()
+    for c in jar.cookies {
+        if c.name.starts_with("sso.cookie.device.") { all.push(c.value.clone()) }
+    }
+    sorted_once(all)
+}
+
+pub fn sorted_once(list: Vec<str>) -> Vec<str> {
+    let sorted = list.clone()
+    sorted.sort()
+    sorted.dedup()
+    sorted
+}
+
+pub fn Jar.add_device(mut jar: Jar, id: str) fails { klms.Failure } {
+    if !valid_cookie("device", id) { fail klms.protocol("KAIST returned an invalid trusted-device identifier") }
+    jar.devices.push(id.clone())
+}

@@ -1,0 +1,103 @@
+/// Small private files: owner-only, inside an owner-only directory, and replaced in one step so a
+/// reader never sees half of one. `what` names a file in messages.
+namespace klms.live.disk
+
+pub fn show(e: std.sys.IoError) -> str { std.text.show(e) }
+
+/// The directory part of a path, `.` for a bare name.
+pub fn parent(path: str) -> str {
+    match klms.text.rcut(path, "/") {
+        .Some((dir, _)) => if dir == "" { "/" } else { dir },
+        .None => ".",
+    }
+}
+
+priv fn secure_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(dir, .Read)?
+    let set = try std.sys.set_file_mode(fd, 0o700)
+    std.sys.Fs.close_quiet(move fd)
+    set?
+}
+
+/// The file's bytes, or nothing when there is no such file.
+pub fn read(path: str, what: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { klms.Failure } {
+    try { .Some(std.sys.Fs.read(path)?) } catch {
+        e => if e.kind is .NotFound { .None } else { fail klms.config("cannot read $what $path: ${show(e)}") },
+    }
+}
+
+/// The file as text, or nothing when there is no such file.
+pub fn read_text(path: str, what: str) -> Option<str> needs { std.sys.Fs } fails { klms.Failure } {
+    let .Some(bytes) = read(path, what)? else { return .None }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// Removes a file; false when it was not there.
+pub fn remove(path: str, what: str) -> bool needs { std.sys.Fs } fails { klms.Failure } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        e => if e.kind is .NotFound { false } else { fail klms.config("cannot remove $what $path: ${show(e)}") },
+    }
+}
+
+priv fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    std.sys.Fs.close_quiet(move fd)
+    wrote?
+}
+
+pub fn write(path: str, bytes: [u8], what: str) needs { std.sys.Fs } fails { klms.Failure } {
+    let dir = parent(path)
+    std.sys.Fs.make_dir_all(dir) catch { e => fail klms.config("cannot create $dir: ${show(e)}") }
+    secure_dir(dir) catch { e => fail klms.config("cannot secure $dir: ${show(e)}") }
+    let (pid, _) = std.sys.Fs.temp_seed(path)
+    let temp = "$path.$pid.tmp"
+    let _ = remove(temp, what)?
+    try {
+        write_new(temp, bytes)?
+        std.sys.Fs.rename(temp, path)?
+    } catch {
+        e => {
+            let _ = try remove(temp, what)
+            fail klms.config("cannot write $what file: ${show(e)}")
+        },
+    }
+}
+
+/// Whether `name` is a leftover of an interrupted [[write]] to `file`.
+priv fn is_leftover(name: str, file: str) -> bool {
+    let rest = klms.text.after(name, "$file.") ?? ""
+    klms.text.all_digits(klms.text.before(rest, ".tmp") ?? "")
+}
+
+/// Removes what interrupted writes left beside `path`. Problems become warnings, so one bad file
+/// cannot stop the rest of a clean-up.
+pub fn sweep(path: str, what: str, mut warnings: Vec<str>) needs { std.sys.Fs } {
+    let dir = parent(path)
+    let file = klms.text.after(path, "$dir/") ?? path.clone()
+    let entries = std.sys.Fs.list(dir) catch {
+        e => {
+            if !(e.kind is .NotFound) { warnings.push("cannot scan $dir for $what temporary files: ${show(e)}") }
+            return
+        },
+    }
+    for entry in entries {
+        if is_leftover(entry.name, file) {
+            let _ = remove("$dir/${entry.name}", what) catch { f => { warnings.push(f.message.clone()); false } }
+        }
+    }
+}
+
+/// Removes a file together with its leftovers; true when it was there.
+pub fn forget(path: str, what: str, mut warnings: Vec<str>) -> bool needs { std.sys.Fs } {
+    let removed = remove(path, what) catch { f => { warnings.push(f.message.clone()); false } }
+    sweep(path, what, mut warnings)
+    removed
+}

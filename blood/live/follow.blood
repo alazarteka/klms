@@ -1,0 +1,126 @@
+/// One request and the redirects after it. The transport never follows a redirect itself: each
+/// caller says which addresses it may be sent on to, and what each hop may carry.
+namespace klms.live
+
+/// What to send. A redirect may turn it into a plain GET.
+pub struct Ask {
+    pub method: http.Method
+    pub url: std.url.Url
+    /// Content type and bytes.
+    pub body: Option<(str, Vec<u8>)>
+    pub max_redirects: u64
+    /// Treat every 3xx as a redirect that must say where to, not just the usual five.
+    pub strict: bool
+    pub timeout_ms: u64
+}
+
+/// An answer that is no longer a redirect, with its body still unread.
+pub struct Landed {
+    pub url: std.url.Url
+    pub status: u16
+    pub headers: http.ClientHeaders
+}
+
+pub fn Landed.header(l: Landed, name: str) -> Option<str> { l.headers.get(name) }
+
+pub fn Landed.length(l: Landed) -> Option<u64> { klms.text.number(l.header("content-length")?.trim()) }
+
+/// Why no answer was reached.
+pub enum Lost {
+    /// The connection itself failed: no route, TLS, a timeout, or a broken reply.
+    Transport { message: str }
+    Refused { failure: klms.Failure }
+    NoLocation
+    BadLocation
+    TooMany
+}
+
+pub trait Hops {
+    /// Headers for one hop, worked out from where it goes.
+    fn headers(p: Self, method: http.Method, url: std.url.Url) -> Vec<(str, str)>
+    /// Whether a redirect may lead to `url`.
+    fn allow(p: Self, url: std.url.Url) fails { klms.Failure }
+    /// Sees every answer, redirects included.
+    fn inspect(mut p: Self, url: std.url.Url, answer: Answer) fails { klms.Failure }
+}
+
+/// The reason a request failed, without the address (which can carry a session key).
+pub fn why(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Timeout { phase } => "timeout: ${match phase { .Connect => "connecting", _ => "request deadline elapsed" }}",
+            .Connect { detail } => "cannot connect: $detail",
+            .Dns { host, .. } => "cannot resolve $host",
+            .Tls { detail, .. } => "TLS: $detail",
+            .Transport { detail } | .BodyRead { detail } => detail.clone(),
+            other => std.text.show(other),
+        },
+        .Response { kind, .. } => match kind {
+            .Malformed { detail } => "malformed response: $detail",
+            other => std.text.show(other),
+        },
+    }
+}
+
+priv fn request(ask: Ask, headers: Vec<(str, str)>, left_ms: u64) -> http.ClientRequest fails { http.InvalidHeader } {
+    let req = http.ClientRequest.new(ask.method, ask.url.text)
+        .with_header("User-Agent", "klms/${klms.VERSION}")?
+        .with_timeout(http.ClientTimeout {
+            connect_ms: std.num.min(CONNECT_MS, left_ms),
+            headers_ms: 0,
+            total_ms: left_ms,
+            idle_ms: 0,
+        })
+    for (name, value) in headers { req = (move req).with_header(name, value)? }
+    if ask.body is .Some((kind, bytes)) {
+        req = (move req).with_bytes_body(bytes.clone()).with_header("Content-Type", kind)?
+    }
+    req
+}
+
+priv const CONNECT_MS: u64 = 8_000
+
+/// Sends `ask` and follows its redirects by hand, all within one time budget. 307 and 308 repeat
+/// the request as it was; any other redirect becomes a GET without a body.
+pub fn follow<P: Hops>(move ask: Ask, mut policy: P) -> Landed needs { Wire, std.sys.Clock } fails { Lost } {
+    let deadline = std.sys.Clock.now() + ask.timeout_ms * 1_000_000
+    let hops: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        if now + 1_000_000 > deadline { fail .Transport { message: "timeout: request deadline elapsed" } }
+        let req = request(ask, policy.headers(ask.method, ask.url), (deadline - now) / 1_000_000) catch {
+            _ => fail .Transport { message: "invalid request header" },
+        }
+        let answer = Wire.send(req) catch { e => fail .Transport { message: why(e) } }
+        policy.inspect(ask.url, answer) catch { failure => fail .Refused { failure } }
+        let status = answer.status
+        let redirect = if ask.strict { status >= 300 && status < 400 } else {
+            status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+        }
+        let to = answer.headers.get("location")
+        if !redirect || to is .None && !ask.strict {
+            return Landed { url: ask.url.clone(), status, headers: answer.headers.clone() }
+        }
+        let location = to ?? fail .NoLocation
+        if hops >= ask.max_redirects { fail .TooMany }
+        hops += 1
+        let next = std.url.resolve(ask.url.text, location) catch { _ => fail .BadLocation }
+        policy.allow(next) catch { failure => fail .Refused { failure } }
+        if status != 307 && status != 308 {
+            ask.method = .Get
+            ask.body = .None
+        }
+        ask.url = next
+    }
+}
+
+/// At most `limit` bytes of the body plus one, so a caller can tell that there was more.
+pub fn read_prefix(limit: u64) -> Vec<u8> needs { Wire } fails { http.ClientError } {
+    let bytes: Vec<u8> = []
+    while bytes.len() <= limit {
+        let .Some(piece) = Wire.read()? else { break }
+        bytes.push_bytes(piece)
+    }
+    if bytes.len() > limit + 1 { bytes.truncate(limit + 1) }
+    bytes
+}

@@ -21,6 +21,17 @@ priv fn pad2(mut out: str, n: u64) {
     out.push_u64(n)
 }
 
+/// A length of time as `HH:MM:SS`.
+pub fn span(seconds: u64) -> str {
+    let out = ""
+    pad2(mut out, seconds / 3600)
+    out.push(":")
+    pad2(mut out, seconds % 3600 / 60)
+    out.push(":")
+    pad2(mut out, seconds % 60)
+    out
+}
+
 priv fn seoul(day: std.time.Date, at: Clock) -> str {
     let out = std.time.format_date(day)
     out.push("T")

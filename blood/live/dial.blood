@@ -1,0 +1,171 @@
+/// The program's one way onto the network. Each request gets a fresh connection, straight to its
+/// host or through an HTTP proxy.
+namespace klms.live
+
+priv const PROXY_HEAD_LIMIT: u64 = 16_384
+
+priv fn refused(req: http.ClientRequest, move detail: str) -> http.ClientError {
+    http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .Transport { detail } }
+}
+
+priv fn timed_out(req: http.ClientRequest) -> http.ClientError {
+    http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .Timeout { phase: .Connect } }
+}
+
+/// Milliseconds left before `deadline` (0 never), or a timeout.
+priv fn left(req: http.ClientRequest, deadline: u64) -> u64 needs { std.sys.Clock } fails { http.ClientError } {
+    if deadline == 0 { return http.CLIENT_FETCH_NO_TIMEOUT_MS }
+    let now = std.sys.Clock.now()
+    if now + 1_000_000 > deadline { fail timed_out(req) }
+    (deadline - now) / 1_000_000
+}
+
+priv fn connect_proxy(proxy: Proxy, req: http.ClientRequest, deadline: u64) -> std.os.Fd from {}
+    needs { std.sys.Net, std.sys.Clock, http.HostLookup } fails { http.ClientError } {
+    let addresses = http.HostLookup.resolve(proxy.host) catch { _ => fail refused(req, "cannot resolve proxy ${proxy.host}") }
+    for a in addresses {
+        let to = std.sys.SocketAddr.parse_ip(a, proxy.port) catch { _ => continue }
+        let ms = left(req, deadline)?
+        return std.sys.Net.connect(to, .Some(std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: (ms % 1000 * 1_000_000).to_i64() })) catch { _ => continue }
+    }
+    fail refused(req, "cannot connect to proxy ${proxy.host}:${proxy.port}")
+}
+
+/// Waits until `fd` has something to read.
+priv fn await_bytes(mut poller: std.sys.Poller, req: http.ClientRequest, deadline: u64)
+    needs { std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    let events: Vec<std.sys.PollEvent> = []
+    while events.len() == 0 {
+        let ns = left(req, deadline)? * 1_000_000
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(ns)) catch { e => fail refused(req, "cannot wait for proxy: ${std.text.show(e)}") }
+    }
+}
+
+priv fn broken_proxy(req: http.ClientRequest, e: std.sys.IoError) -> http.ClientError {
+    refused(req, "proxy connection failed: ${std.text.show(e)}")
+}
+
+/// Asks the proxy for a tunnel. Reads byte by byte, so nothing of the tunnel itself is consumed.
+priv fn ask_tunnel(fd: std.os.Fd, proxy: Proxy, req: http.ClientRequest, target: str, deadline: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { http.ClientError } {
+    let ask = "CONNECT $target HTTP/1.1\r\nHost: $target\r\n"
+    if proxy.login is .Some(login) {
+        ask.push("Proxy-Authorization: Basic ${std.enc.base64_str(login, .Standard)}\r\n")
+    }
+    ask.push("\r\n")
+    let poller = std.sys.Poll.open() catch { e => fail broken_proxy(req, e) }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    try {
+        std.sys.Net.send(fd, ask)?
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    } catch { e => fail broken_proxy(req, e) }
+    let head = std.bytes.Bytes.new()
+    while !head.view_of().ends_with("\r\n\r\n") {
+        if head.len() >= PROXY_HEAD_LIMIT { fail refused(req, "proxy answered with too much") }
+        await_bytes(mut poller, req, deadline)?
+        let n = std.sys.Net.recv_upto(fd, mut head, 1) catch { e => fail broken_proxy(req, e) }
+        if n == 0 { fail refused(req, "proxy closed the connection") }
+    }
+    let words = klms.text.words(std.text.from_utf8_lossy(head.view_of()))
+    let status = words.get(1) ?? ""
+    if status != "200" { fail refused(req, "proxy refused the connection (HTTP $status)") }
+}
+
+/// Opens `req` through `proxy`. TLS runs end to end inside the tunnel, so the proxy sees only the
+/// host's name.
+priv fn open_through(proxy: Proxy, url: std.url.Url, req: http.ClientRequest, config: http.StreamConfig) -> http.HttpStream from {}
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.HostLookup, http.Tls } fails { http.ClientError } {
+    let budget = std.num.min(req.timeout.connect_ms, req.timeout.total_ms)
+    let deadline = std.sys.Clock.now() + budget * 1_000_000
+    let fd = connect_proxy(proxy, req, deadline)?
+    let asked: Result<u64, http.ClientError> = try {
+        ask_tunnel(fd, proxy, req, "${url.host}:${url.port ?? 443}", deadline)?
+        .Ok(left(req, deadline)?)
+    } catch { e => .Err(e) }
+    let ms = match asked {
+        .Ok(ms) => ms,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let config_tls = http.TlsConnectConfig { server_name: url.host.clone(), alpn_h2: false, timeout_ms: ms }
+    match http.Tls.connect(move fd, config_tls) {
+        .Ok(http.TlsOpened { stream, alpn: _ }) => http.HttpStream.open_tls(move stream, req, config)?,
+        .Err(http.TlsConnectError { fd: back, error }) => {
+            std.sys.Net.close_quiet(move back)
+            fail error
+        },
+    }
+}
+
+/// What a server answered, before its body is read.
+pub struct Answer {
+    pub status: u16
+    pub headers: http.ClientHeaders
+}
+
+/// The program's whole network: one request at a time, and its answer read in pieces. Never
+/// follows a redirect, so every address asked for was chosen by the caller.
+pub service Wire {
+    /// Sends a request. Whatever was left of the previous answer is dropped.
+    fn send(req: http.ClientRequest) -> Answer fails { http.ClientError }
+    /// The next piece of the answer's body, or nothing once it is complete.
+    fn read() -> Option<Vec<u8>> fails { http.ClientError }
+    /// Drops what is left of the answer and closes its connection.
+    fn done()
+}
+
+/// Puts `next` on the line and closes whatever was there.
+priv fn put(mut line: Option<http.HttpStream>, move next: Option<http.HttpStream>)
+    needs { http.Tls, std.sys.Net, std.sys.Poll } {
+    match std.mem.replace(mut line, move next) {
+        .Some(old) => http.HttpStream.close(move old),
+        .None => (),
+    }
+}
+
+priv fn next_piece(mut line: Option<http.HttpStream>) -> Result<Option<Vec<u8>>, http.ClientError>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match std.mem.replace(mut line, .None) {
+        .Some(stream) => {
+            let got = try http.HttpStream.next_chunk(mut stream)
+            put(mut line, .Some(move stream))
+            move got
+        },
+        .None => .Ok(.None),
+    }
+}
+
+priv fn hang_up(move line: std.sync.Mutex<Option<http.HttpStream>>) needs { http.Tls, std.sys.Net, std.sys.Poll } {
+    match std.sync.Mutex.into_inner(move line) {
+        .Some(stream) => http.HttpStream.close(move stream),
+        .None => (),
+    }
+}
+
+/// Connects directly, or through a proxy when one applies.
+pub layer Wire.Dial(move proxies: Proxies): Wire
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.HostLookup, http.Tls } {
+    let line: std.sync.Mutex<Option<http.HttpStream>> = std.sync.Mutex.new<Option<http.HttpStream>>(.None)
+    defer hang_up(move line)
+
+    fn send(req: http.ClientRequest) -> Answer fails { http.ClientError } {
+        let config = http.StreamConfig { allow_http: true, allow_private_ips: true }
+        let url = std.url.parse(req.url) catch { _ => fail refused(req, "invalid URL") }
+        let proxy = proxies.pick(url) catch { _ => fail refused(req, "invalid proxy URL in the environment") }
+        let stream = match proxy {
+            .Some(p) => open_through(p, url, req, config)?,
+            .None => http.HttpStream.open(req, config)?,
+        }
+        let answer = Answer { status: stream.status(), headers: stream.headers() }
+        std.sync.Mutex.with(line, |mut l: Option<http.HttpStream>| { put(mut l, .Some(move stream)) })
+        answer
+    }
+    fn read() -> Option<Vec<u8>> fails { http.ClientError } {
+        std.sync.Mutex.with(line, |mut l: Option<http.HttpStream>| -> Result<Option<Vec<u8>>, http.ClientError> { next_piece(mut l) })?
+    }
+    fn done() {
+        std.sync.Mutex.with(line, |mut l: Option<http.HttpStream>| { put(mut l, .None) })
+    }
+}

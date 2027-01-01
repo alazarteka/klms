@@ -1,0 +1,111 @@
+/// Looking at a raw answer without showing its secrets.
+namespace klms
+
+@derive(std.Json, Eq, Show)
+pub struct Preview {
+    pub url: str
+    pub content_type: Option<str>
+    pub bytes: u64
+    pub body: str
+    pub truncated: bool
+    pub redacted: bool
+}
+
+/// Reads the start of a permitted address and shows it as text. HTML and JSON only.
+pub fn preview(path: str, max_bytes: u64) -> Preview needs { Raw } fails { Failure } {
+    let target = std.url.resolve("https://klms.invalid/", path) catch { _ => fail usage("invalid request target") }
+    check_read(target) catch { f => fail usage(f.message) }
+    let head = Raw.read(path, max_bytes)?
+    let kind = klms.text.lower(head.content_type ?? "")
+    let text = std.text.from_utf8_lossy(head.bytes)
+    let (body, redacted) = if kind.contains("text/html") {
+        let shown = redact(klms.page.content_text(Dom.read(text)?))
+        let changed = shown != text
+        (shown, changed)
+    } else if !kind.contains("json") {
+        fail Failure.new(.ContentUnavailable, "request get previews HTML and JSON only; use `files download` for other content")
+    } else if head.truncated {
+        ("[JSON preview omitted because the bounded response is incomplete]", true)
+    } else {
+        let json = std.json.Value.parse(text) catch { e => fail shape("invalid JSON response: ${std.text.show(e)}") }
+        let plain = json.encode()
+        let shown = ""
+        push_redacted(mut shown, json)
+        let changed = shown != plain
+        (shown, changed)
+    }
+    Preview {
+        url: klms.link.display(head.url),
+        content_type: head.content_type.clone(),
+        bytes: head.bytes.len(),
+        body,
+        truncated: head.truncated,
+        redacted,
+    }
+}
+
+/// Writes `v` out again with its secrets blanked.
+priv fn push_redacted(mut out: str, v: std.json.Value) {
+    match v {
+        .Object { keys, values } => {
+            out.push("{")
+            for i in 0..keys.len() {
+                if i > 0 { out.push(",") }
+                out.push("${std.json.encode(keys[i])}:")
+                if klms.link.sensitive(keys[i]) { out.push("\"[REDACTED]\"") } else { push_redacted(mut out, values[i]) }
+            }
+            out.push("}")
+        },
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                push_redacted(mut out, items[i])
+            }
+            out.push("]")
+        },
+        .Str { value } => out.push(std.json.encode(redact(value))),
+        _ => out.push(v.encode()),
+    }
+}
+
+/// Blanks what follows `sesskey=`, `"token": "` and their like.
+pub fn redact(s: str) -> str {
+    let out = s.clone()
+    for key in ["sesskey", "logintoken", "moodlesession", "token"] { out = redact_key(out, key) }
+    out
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 12 }
+
+priv fn redact_key(s: str, key: str) -> str {
+    let lower = klms.text.lower(s)
+    let out = ""
+    let done: u64 = 0
+    loop {
+        let found = std.text.find_from(lower, key, done) catch { _ => break }
+        let after = found + key.len()
+        let at = after
+        while at < s.len() && (is_space(s.byte(at)) && s.byte(at) != 12 || s.byte(at) == '"' || s.byte(at) == '\'') { at += 1 }
+        if at >= s.len() || s.byte(at) != ':' && s.byte(at) != '=' {
+            out.push(s[done..after])
+            done = after
+            continue
+        }
+        at += 1
+        while at < s.len() && is_space(s.byte(at)) { at += 1 }
+        let quote: u8 = if at < s.len() && (s.byte(at) == '"' || s.byte(at) == '\'') { s.byte(at) } else { 0 }
+        if quote != 0 { at += 1 }
+        out.push(s[done..at])
+        out.push("[REDACTED]")
+        while at < s.len() && !value_ends(s.byte(at), quote) { at += 1 }
+        done = at
+    }
+    out.push(s[done..])
+    out
+}
+
+priv fn value_ends(b: u8, quote: u8) -> bool {
+    if quote != 0 { return b == quote }
+    is_space(b) || b == '&' || b == ',' || b == '}' || b == ']'
+}

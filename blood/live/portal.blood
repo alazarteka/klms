@@ -1,0 +1,224 @@
+/// KLMS over the network, as the services the core operations ask for. Every address passes the
+/// core's read rules before it is requested and again wherever a redirect leads.
+namespace klms.live
+
+priv const PAGE_LIMIT: u64 = 8_388_608
+priv const FILE_LIMIT: u64 = 268_435_456
+/// How much of an answer is enough to recognise a sign-in page.
+priv const SAMPLE: u64 = 65_536
+priv const MAX_REDIRECTS: u64 = 5
+
+priv fn network(move message: str) -> klms.Failure { klms.Failure.new(.NetworkError, message) }
+
+priv fn too_big(limit: u64) -> klms.Failure {
+    klms.Failure.new(.LimitExceeded, "KLMS response exceeded the $limit byte limit")
+}
+
+/// A signed-in connection to one KLMS site.
+pub struct Door {
+    site: klms.Site
+    cookie: str
+    timeout_ms: u64
+}
+
+pub fn Door.new(site: klms.Site, cookie: str, timeout_ms: u64) -> Door {
+    Door { site: klms.Site { url: site.url.clone() }, cookie: cookie.clone(), timeout_ms }
+}
+
+priv struct DoorHops {
+    site: std.url.Url
+    from: std.url.Url
+    headers: Vec<(str, str)>
+}
+
+impl Hops for DoorHops {
+    fn headers(p: Self, _method: http.Method, _url: std.url.Url) -> Vec<(str, str)> { p.headers.clone() }
+    fn allow(p: Self, url: std.url.Url) fails { klms.Failure } {
+        if !klms.link.same_origin(url, p.site) { fail klms.shape("cross-origin redirect refused") }
+        if klms.link.has_userinfo(url) { fail klms.shape("URL userinfo refused") }
+        klms.check_redirect(p.from, url)?
+    }
+    fn inspect(mut _p: Self, _url: std.url.Url, _answer: Answer) fails { klms.Failure } {}
+}
+
+priv fn Door.send(d: Door, move ask: Ask, move headers: Vec<(str, str)>, context: str) -> Landed
+    needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    headers.push(("Cookie", d.cookie.clone()))
+    let hops = DoorHops { site: d.site.url.clone(), from: ask.url.clone(), headers }
+    follow(move ask, mut hops) catch {
+        Lost.Transport { message } => fail network("$context: $message"),
+        Lost.Refused { failure } => fail failure,
+        Lost.TooMany => fail network("$context: too many redirects"),
+        Lost.NoLocation | Lost.BadLocation => fail network("$context: invalid redirect"),
+    }
+}
+
+/// Starts reading `path`; the body is still on the wire, so the caller must end with `Wire.done`.
+pub fn Door.get(d: Door, path: str) -> Landed needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    let url = d.site.resolve(path)?
+    klms.check_read(url)?
+    let ask = Ask { method: .Get, url, body: .None, max_redirects: MAX_REDIRECTS, strict: false, timeout_ms: d.timeout_ms }
+    let landed = d.send(move ask, [], "KLMS request failed")?
+    if landed.status < 200 || landed.status >= 300 {
+        Wire.done()
+        fail klms.http_status(landed.status, landed.url.path)
+    }
+    landed
+}
+
+priv fn is_html(landed: Landed, start: [u8]) -> bool {
+    if klms.text.lower(landed.header("content-type") ?? "").contains("html") { return true }
+    let head = klms.text.lower(std.text.from_utf8_lossy(start[0..std.num.min(start.len(), 512)]))
+    head.contains("<!doctype html") || head.contains("<html")
+}
+
+/// KLMS answers an expired session with its sign-in page, whatever was asked for.
+priv fn check_signed_in(landed: Landed, start: [u8]) fails { klms.Failure } {
+    if !is_html(landed, start) { return }
+    if klms.text.lower(landed.url.path).contains("/login/") || klms.is_login_page(std.text.from_utf8_lossy(start)) {
+        fail klms.expired_session()
+    }
+}
+
+priv fn read_page(landed: Landed) -> Vec<u8> needs { Wire } fails { klms.Failure } {
+    if landed.length() is .Some(n) && n > PAGE_LIMIT { fail too_big(PAGE_LIMIT) }
+    let bytes = read_prefix(PAGE_LIMIT) catch { e => fail network("failed to read KLMS response: ${why(e)}") }
+    if bytes.len() > PAGE_LIMIT { fail too_big(PAGE_LIMIT) }
+    bytes
+}
+
+priv fn Door.page(d: Door, path: str) -> klms.Document needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    let landed = d.get(path)?
+    defer Wire.done()
+    let bytes = read_page(landed)?
+    let body = std.text.from_utf8_lossy(bytes)
+    if klms.text.lower(landed.url.path).contains("/login/") || klms.is_login_page(body) { fail klms.expired_session() }
+    klms.Document { url: landed.url.clone(), body }
+}
+
+priv fn Door.head(d: Door, path: str, max_bytes: u64) -> klms.Head needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    check_operand(d.site, path)?
+    let landed = d.get(path)?
+    defer Wire.done()
+    let bytes = read_prefix(max_bytes) catch { e => fail network("failed to read KLMS response: ${why(e)}") }
+    let truncated = bytes.len() > max_bytes
+    if truncated { bytes.truncate(max_bytes) }
+    check_signed_in(landed, bytes)?
+    klms.Head { url: landed.url.clone(), content_type: landed.header("content-type"), bytes, truncated }
+}
+
+/// A typed address that cannot be on this site is the person's mistake, not KLMS's.
+priv fn check_operand(site: klms.Site, path: str) fails { klms.Failure } {
+    let _ = site.resolve(path) catch { f => fail klms.usage(f.message) }
+}
+
+// ---- Moodle's data calls ----
+
+/// The only calls ever made. None of them changes course data.
+@derive(Copy)
+priv enum Call {
+    TimeLeft
+    /// Resets the idle timer.
+    Touch
+    Enrolled { offset: u64 }
+}
+
+priv fn Call.name(c: Call) -> str {
+    match c {
+        .TimeLeft => "core_session_time_remaining",
+        .Touch => "core_session_touch",
+        .Enrolled { .. } => "core_course_get_enrolled_courses_by_timeline_classification",
+    }
+}
+
+priv fn Call.args(c: Call) -> str {
+    match c {
+        .Enrolled { offset } => "{\"classification\":\"allincludinghidden\",\"limit\":100,\"offset\":$offset,\"sort\":\"fullname\"}",
+        _ => "{}",
+    }
+}
+
+priv fn Door.key(d: Door) -> str needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    klms.page.session_key(d.page("/my/")?.body)?
+}
+
+priv fn Door.call(d: Door, key: str, call: Call) -> std.json.Value needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    let name = call.name()
+    let query = klms.link.form([("sesskey", key.clone()), ("info", name.clone())])
+    let body = "[{\"index\":0,\"methodname\":\"$name\",\"args\":${call.args()}}]"
+    let ask = Ask {
+        method: .Post,
+        url: d.site.resolve("${klms.AJAX_PATH}?$query")?,
+        body: .Some(("application/json", std.bytes.of_str(body))),
+        max_redirects: MAX_REDIRECTS,
+        strict: false,
+        timeout_ms: d.timeout_ms,
+    }
+    let landed = d.send(move ask, [("X-Requested-With", "XMLHttpRequest")], "KLMS AJAX request failed")?
+    defer Wire.done()
+    if landed.status < 200 || landed.status >= 300 { fail klms.http_status(landed.status, klms.AJAX_PATH) }
+    answer_of(std.text.from_utf8_lossy(read_page(landed)?))?
+}
+
+/// The one result inside a data call's answer.
+pub fn answer_of(body: str) -> std.json.Value fails { klms.Failure } {
+    let json = std.json.Value.parse(body) catch { e => fail klms.shape("invalid KLMS AJAX response: ${std.text.show(e)}") }
+    let first = json.at_view(0) ?? fail klms.shape("KLMS AJAX response was not a non-empty array")
+    let failed = match first.get_view("error") { .Some(flag) => flag.as_bool() ?? false, .None => false }
+    if failed {
+        let deep: Option<str> = match first.get_view("exception") { .Some(x) => text_at(x, "message"), .None => .None }
+        let message = deep ?? text_at(first, "message") ?? "KLMS AJAX returned an error"
+        let lower = klms.text.lower(message)
+        for word in ["session", "sesskey", "login"] { if lower.contains(word) { fail klms.expired_session() } }
+        fail klms.Failure.new(.UpstreamError, message)
+    }
+    let .Some(data) = first.get_view("data") else { return .Null }
+    data.to_owned()
+}
+
+priv fn Door.enrolled(d: Door) -> Vec<klms.Course> needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    let key = d.key()?
+    let out: Vec<klms.Course> = []
+    let seen: std.Set<str> = std.Set.new()
+    let offset: u64 = 0
+    loop {
+        let (found, next) = klms.parse.enrolled(d.call(key, .Enrolled { offset })?, d.site)?
+        if found.len() == 0 { return out }
+        if next <= offset { fail klms.shape("enrolled-course pagination did not advance") }
+        for course in found {
+            if seen.contains(course.id) { continue }
+            seen.insert(course.id.clone())
+            out.push(course.clone())
+        }
+        if next > 100_000 || out.len() > 10_000 {
+            fail klms.Failure.new(.LimitExceeded, "enrolled-course discovery exceeded its bounded pagination limit")
+        }
+        offset = next
+    }
+}
+
+priv fn Door.time(d: Door, extend: bool) -> klms.SessionTime needs { Wire, std.sys.Clock } fails { klms.Failure } {
+    let key = d.key()?
+    if extend { let _ = d.call(key, .Touch)? }
+    let data = d.call(key, .TimeLeft)?
+    let inner: Option<u64> = match data.get_view("timeremaining") { .Some(v) => v.as_u64(), .None => .None }
+    let seconds = inner ?? data.as_u64() ?? fail klms.shape("session time response did not contain timeremaining")
+    klms.SessionTime {
+        remaining_seconds: seconds,
+        remaining: klms.date.span(seconds),
+        bootstrap_may_have_extended_session: true,
+        extended: extend,
+    }
+}
+
+/// KLMS for a signed-in person.
+pub layer Portal(move door: Door): klms.Listing, klms.Opening, klms.Session, klms.Files, klms.Raw
+    needs { Wire, std.sys.Clock, std.sys.Fs } {
+    fn list(at: klms.Index) -> klms.Document fails { klms.Failure } { door.page(at.path())? }
+    fn enrolled() -> Vec<klms.Course> fails { klms.Failure } { door.enrolled()? }
+    fn site() -> klms.Site { klms.Site { url: door.site.url.clone() } }
+    fn open(what: klms.Ref) -> klms.Document fails { klms.Failure } { door.page(what.path())? }
+    fn time(extend: bool) -> klms.SessionTime fails { klms.Failure } { door.time(extend)? }
+    fn save(source: str, out: str) -> klms.Done<klms.Saved> fails { klms.Failure } { door.save(source, out)? }
+    fn read(path: str, max_bytes: u64) -> klms.Head fails { klms.Failure } { door.head(path, max_bytes)? }
+}

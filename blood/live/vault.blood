@@ -1,0 +1,291 @@
+/// Optional password storage: the macOS keychain through `/usr/bin/security`, a Linux keyring
+/// through `secret-tool`, or, only when asked for, a plaintext owner-only file. Passwords reach
+/// those programs on standard input, never as an argument or in the environment.
+namespace klms.live
+
+priv const SERVICE: str = "klms"
+priv const PROBE: str = "klms-availability-probe"
+priv const HELPER_SECONDS: u64 = 30
+/// Longest password any vault keeps, in bytes.
+priv const MAX_SECRET: u64 = 1024
+
+/// Where one password lives, with the program or file that holds it.
+@derive(Eq, Show)
+pub enum Vault {
+    Keychain { program: str }
+    Keyring { program: str }
+    Plain { path: str }
+}
+
+pub fn Vault.name(v: Vault) -> str {
+    match v { .Keychain { .. } => "keychain", .Keyring { .. } => "secret-service", .Plain { .. } => "plaintext-file" }
+}
+
+/// What this computer offers. Tests point it at stand-in programs.
+pub struct Vaults {
+    pub mac: bool
+    pub security: str
+    pub search_path: str
+    pub file: str
+}
+
+pub fn Vaults.here(places: Places) -> Vaults needs { std.sys.Env } {
+    Vaults {
+        mac: std.os.target() is .MacOs,
+        security: "/usr/bin/security",
+        search_path: std.sys.Env.var("PATH") ?? "",
+        file: places.credentials(),
+    }
+}
+
+priv fn is_program(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return false }
+    st.kind is .File && st.mode & 0o111 != 0
+}
+
+pub fn Vaults.secret_tool(v: Vaults) -> Option<str> needs { std.sys.Fs } {
+    for dir in std.path.split_paths(v.search_path) {
+        if dir != "" && is_program("$dir/secret-tool") { return .Some("$dir/secret-tool") }
+    }
+    .None
+}
+
+/// Picks a vault for a new password. `allow_plain` is the person's explicit consent.
+pub fn Vaults.choose(v: Vaults, allow_plain: bool) -> Vault needs { std.sys.Fs, std.sys.Process } fails { klms.Failure } {
+    if v.mac { return .Keychain { program: v.security.clone() } }
+    let reason = "`secret-tool` (libsecret) is not installed"
+    if v.secret_tool() is .Some(program) {
+        let keyring = Vault.Keyring { program }
+        if keyring.answers() { return keyring }
+        reason = UNREACHABLE
+    }
+    if allow_plain { return .Plain { path: v.file.clone() } }
+    fail klms.config("cannot remember the password: there is no OS keyring here ($reason)").with_hint(
+        "Rerun with `--insecure-storage` to store the password in a plaintext file readable only by you (${v.file}), or omit `--remember-password` and enter the password each time.",
+    )
+}
+
+priv const UNREACHABLE: str = "`secret-tool` cannot reach a Secret Service (no D-Bus session or unlocked keyring)"
+
+/// The vault a remembered login names.
+pub fn Vaults.open(v: Vaults, name: str) -> Vault needs { std.sys.Fs } fails { klms.Failure } {
+    match name {
+        "keychain" => .Keychain { program: v.security.clone() },
+        "secret-service" => .Keyring {
+            program: v.secret_tool() ?? fail klms.config("the stored password lives in the Secret Service but `secret-tool` is not installed"),
+        },
+        "plaintext-file" => .Plain { path: v.file.clone() },
+        other => fail klms.config("unknown password backend ${klms.text.quoted(other)} in remembered login")
+            .with_hint("Run `klms auth forget` to discard the remembered login, then sign in again."),
+    }
+}
+
+/// How to clear a vault by hand when it can never be opened on this computer; nothing when it can
+/// be, even if it fails for now.
+pub fn Vaults.by_hand(v: Vaults, name: str) -> Option<str> needs { std.sys.Fs } {
+    match name {
+        "keychain" => if std.sys.Fs.exists(v.security) ?? false { .None } else {
+            .Some("delete the `klms` items in Keychain Access on the Mac that stored them")
+        },
+        "secret-service" => if v.secret_tool() is .Some(_) { .None } else {
+            .Some("install `secret-tool` (libsecret) and rerun `klms auth forget`, or delete the `klms` items with a keyring manager")
+        },
+        "plaintext-file" => .None,
+        _ => .Some("delete any `klms` entries from that password store by hand"),
+    }
+}
+
+// ---- helper programs ----
+
+priv struct Finished {
+    code: i32
+    out: str
+    err: str
+}
+
+priv fn run(program: str, args: [str], input: Option<str>) -> Finished needs { std.sys.Process } fails { klms.Failure } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, HELPER_SECONDS * 1_000_000_000)
+    let name = klms.text.rcut(program, "/") ?? ("", program.clone())
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        // A helper that exits early closes the pipe; its status reports why.
+        if input is .Some(text) { let _ = try std.sys.IoChild.write_all(mut child, text) }
+        std.sys.IoChild.close_stdin(mut child)
+        let out = std.sys.IoChild.close(move child)?
+        if out.timed_out { fail std.sys.io(.TimedOut, program) }
+        Finished { code: match out.status { .Code { code } => code.to_i32(), _ => -1 }, out: out.stdout.clone(), err: klms.text.trim(out.stderr) }
+    } catch {
+        e => if e.kind is .TimedOut { fail klms.config("`${name.1}` did not finish within $HELPER_SECONDS seconds") }
+            else { fail klms.config("cannot run `${name.1}`: ${klms.live.disk.show(e)}") },
+    }
+}
+
+priv fn Finished.secret(f: Finished) -> str {
+    let end = f.out.len()
+    while end > 0 && (f.out.byte(end - 1) == '\n' || f.out.byte(end - 1) == '\r') { end -= 1 }
+    f.out[0..end].clone()
+}
+
+priv fn Finished.failure(f: Finished, what: str) -> klms.Failure { klms.config("$what failed: ${f.err}") }
+
+/// Quotes one word for the `security -i` command reader.
+priv fn quoted_word(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == '\\' || c == '"' { out.push("\\") }
+        out.push_char(c)
+    }
+    out.push("\"")
+    out
+}
+
+priv fn clear_keyring(program: str, account: Option<str>) -> bool needs { std.sys.Process } fails { klms.Failure } {
+    let which: Vec<str> = ["service", SERVICE.clone()]
+    if account is .Some(a) { which.push("account"); which.push(a.clone()) }
+    let clear: Vec<str> = ["clear"]
+    clear.append_cloned(which)
+    let done = run(program, clear, .None)?
+    if done.err != "" || done.code != 0 && done.code != 1 { fail done.failure("Secret Service delete") }
+    // `clear` skips locked items while `search --all` still lists them. Its output can hold
+    // passwords, so only whether there was any is looked at.
+    let search: Vec<str> = ["search", "--all"]
+    search.append_cloned(which)
+    let rest = run(program, search, .None)?
+    if rest.code != 0 || rest.err != "" || rest.out != "" {
+        fail klms.config("could not confirm Secret Service deletion; klms entries may remain (unlock the keyring and retry `klms auth forget`)")
+    }
+    done.code == 0
+}
+
+// ---- the plaintext file ----
+
+@derive(std.Json)
+priv struct CredentialFile {
+    version: u64 = 0
+    passwords: std.Map<str, str> = std.Map.new()
+}
+
+priv fn read_credentials(path: str) -> CredentialFile needs { std.sys.Fs } fails { klms.Failure } {
+    let .Some(text) = klms.live.disk.read_text(path, "credentials file")? else { return CredentialFile {} }
+    std.json.decode<CredentialFile>(text) catch {
+        e => fail klms.config("invalid credentials file $path: ${std.text.show(e)}").with_hint("Run `klms auth forget` to remove it."),
+    }
+}
+
+priv fn write_credentials(path: str, file: CredentialFile) needs { std.sys.Fs } fails { klms.Failure } {
+    if file.passwords.len() == 0 {
+        let _ = klms.live.disk.remove(path, "credentials file")?
+    } else {
+        klms.live.disk.write(path, std.json.encode_pretty(file), "credentials")?
+    }
+}
+
+// ---- operations ----
+
+/// Whether the vault can be asked anything at all.
+priv fn Vault.answers(v: Vault) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let _ = v.lookup(PROBE) catch { _ => return false }
+    true
+}
+
+pub fn Vault.lookup(v: Vault, account: str) -> Option<std.Redacted<str>> needs { std.sys.Fs, std.sys.Process } fails { klms.Failure } {
+    match v {
+        .Keychain { program } => {
+            let done = run(program, ["find-generic-password", "-s", SERVICE, "-a", account.clone(), "-w"], .None)?
+            match done.code {
+                0 => .Some(std.Redacted.new(done.secret())),
+                44 => .None,
+                _ => fail done.failure("macOS keychain lookup"),
+            }
+        },
+        .Keyring { program } => {
+            let done = run(program, ["lookup", "service", SERVICE, "account", account.clone()], .None)?
+            if done.code == 0 && done.out != "" { return .Some(std.Redacted.new(done.secret())) }
+            if (done.code == 0 || done.code == 1) && done.err == "" { return .None }
+            fail done.failure("Secret Service lookup")
+        },
+        .Plain { path } => {
+            let file = read_credentials(path)?
+            try { .Some(std.Redacted.new(file.passwords.get(account)?.clone())) } catch { _ => .None }
+        },
+    }
+}
+
+priv fn has_control(s: str) -> bool {
+    for c in s.chars() { if c < ' ' || c >= '\u{7f}' && c < '\u{a0}' { return true } }
+    false
+}
+
+pub fn Vault.store(v: Vault, account: str, secret: str) needs { std.sys.Fs, std.sys.Process } fails { klms.Failure } {
+    if secret == "" || has_control(secret) {
+        fail klms.usage("a remembered password cannot be empty or contain control characters")
+    }
+    if secret.len() > MAX_SECRET { fail klms.usage("a remembered password cannot be longer than $MAX_SECRET bytes") }
+    match v {
+        .Keychain { program } => keychain_store(v, program, account, secret)?,
+        .Keyring { program } => {
+            let done = run(program, ["store", "--label=klms", "service", SERVICE, "account", account.clone()], .Some(secret.clone()))?
+            if done.code != 0 { fail klms.config("the Secret Service refused the password: ${done.err}") }
+        },
+        .Plain { path } => {
+            let file = read_credentials(path)?
+            file.version = 1
+            file.passwords.insert(account.clone(), secret.clone())
+            write_credentials(path, file)?
+        },
+    }
+}
+
+priv fn keychain_store(v: Vault, program: str, account: str, secret: str) needs { std.sys.Fs, std.sys.Process } fails { klms.Failure } {
+    // `security -w` prints anything outside printable ASCII as hex, so it could not be read back.
+    for b in std.bytes.of_str(secret) {
+        if b < 32 || b > 126 {
+            fail klms.usage("the macOS keychain can only remember passwords of printable ASCII characters")
+                .with_hint("Omit `--remember-password` and enter the password each time.")
+        }
+    }
+    let line = "add-generic-password -U -s $SERVICE -a ${quoted_word(account)} -w ${quoted_word(secret)}\n"
+    let done = run(program, ["-i"], .Some(line))?
+    // `security -i` can report a failed command only in text, so prove the write by reading it back.
+    let kept = match try v.lookup(account) { .Ok(.Some(found)) => std.Redacted.eq_str(found, secret), _ => false }
+    if done.code != 0 || !kept {
+        let message = "the macOS keychain did not accept the password"
+        v.clear(account) catch { f => message = "$message; rollback failed: ${f.message}" }
+        fail klms.config(message).with_hint("Unlock the login keychain and retry, or omit `--remember-password`.")
+    }
+}
+
+/// Deletes one account's password; deleting an absent one succeeds.
+pub fn Vault.clear(v: Vault, account: str) needs { std.sys.Fs, std.sys.Process } fails { klms.Failure } {
+    match v {
+        .Keychain { program } => {
+            let done = run(program, ["delete-generic-password", "-s", SERVICE, "-a", account.clone()], .None)?
+            if done.code != 0 && done.code != 44 { fail done.failure("macOS keychain delete") }
+        },
+        .Keyring { program } => { let _ = clear_keyring(program, .Some(account.clone()))? },
+        .Plain { path } => {
+            let file = read_credentials(path)?
+            if file.passwords.remove(account) is .Some(_) { write_credentials(path, file)? }
+        },
+    }
+}
+
+/// Deletes every password this program ever stored there; true when there was one.
+pub fn Vault.clear_all(v: Vault) -> bool needs { std.sys.Fs, std.sys.Process } fails { klms.Failure } {
+    match v {
+        .Keychain { program } => {
+            for n: u64 in 0..256 {
+                let done = run(program, ["delete-generic-password", "-s", SERVICE], .None)?
+                if done.code == 44 { return n > 0 }
+                if done.code != 0 { fail done.failure("macOS keychain delete") }
+            }
+            fail klms.config("macOS keychain purge reached the limit of 256 deletions; passwords may remain")
+        },
+        .Keyring { program } => clear_keyring(program, .None) catch {
+            f => if v.answers() { fail f } else { fail klms.config(UNREACHABLE.clone()) },
+        },
+        .Plain { path } => klms.live.disk.remove(path, "credentials file")?,
+    }
+}

@@ -1,0 +1,68 @@
+/// Which requests go through an HTTP proxy, from the same environment variables curl reads.
+namespace klms.live
+
+/// The proxy settings of one run, as written in the environment.
+@derive(Eq, Show)
+pub struct Proxies {
+    /// For `https` addresses. Plain `http` is loopback-only here, and loopback is never proxied.
+    pub https: Option<str>
+    pub bypass: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct Proxy {
+    pub host: str
+    pub port: u16
+    /// `user:password` from the proxy address, still to be encoded.
+    pub login: Option<str>
+}
+
+priv fn first_set(names: [str]) -> Option<str> needs { std.sys.Env } {
+    for name in names {
+        let value = std.sys.Env.var(name) ?? ""
+        if value.trim().len() > 0 { return .Some(value.trim().clone()) }
+    }
+    .None
+}
+
+pub fn Proxies.from_env() -> Proxies needs { std.sys.Env } {
+    Proxies {
+        https: first_set(["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]),
+        bypass: first_set(["no_proxy", "NO_PROXY"]),
+    }
+}
+
+priv fn bare_host(s: str) -> str {
+    let host = s.trim().clone()
+    while host.starts_with(".") { host = host[1..].clone() }
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    klms.text.lower(host)
+}
+
+/// `bypass` is `*` or a list of hosts, each covering its subdomains too.
+priv fn bypassed(bypass: str, host: str) -> bool {
+    for part in bypass.split(",") {
+        let entry = bare_host(part)
+        if entry == "*" || entry.len() > 0 && (host == entry || host.ends_with(".$entry")) { return true }
+    }
+    false
+}
+
+priv fn Proxy.parse(s: str) -> Option<Proxy> {
+    let full = if s.contains("://") { s.clone() } else { "http://$s" }
+    let url = std.url.parse(full) catch { _ => return .None }
+    if url.scheme != "http" { return .None }
+    let login: Option<str> = match klms.text.rcut(klms.text.after(full, "://")?, "@") {
+        .Some((login, _)) => .Some(login),
+        .None => .None,
+    }
+    .Some(Proxy { host: url.host, port: url.port ?? 80, login })
+}
+
+/// The proxy for a request to `url`, if one applies. Fails with a reason when the setting is unusable.
+pub fn Proxies.pick(p: Proxies, url: std.url.Url) -> Option<Proxy> fails { std.Malformed } {
+    let .Some(setting) = p.https else { return .None }
+    if url.scheme != "https" || klms.link.is_loopback(url) { return .None }
+    if bypassed(p.bypass ?? "", bare_host(url.host)) { return .None }
+    .Some(Proxy.parse(setting) ?? fail std.Malformed { at: 0 })
+}

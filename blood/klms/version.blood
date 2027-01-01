@@ -1,0 +1,4 @@
+/// The program's version, as sent to KLMS and printed by `--version`.
+namespace klms
+
+pub const VERSION: str = "0.1.0"

@@ -91,16 +91,16 @@ pub fn Ref.text(r: Ref) -> str {
     }
 }
 
-/// What a command accepts: `assign`, `quiz` or `courseboard` activities, or board posts.
+/// What a command accepts: `assign`, `quiz` or `courseboard` activities, board posts, or files.
 @derive(Copy, Eq)
-pub enum Want { Assignment, Quiz, Board, Post }
+pub enum Want { Assignment, Quiz, Board, Post, File }
 
 priv fn Want.module(w: Want) -> Option<str> {
     match w {
         .Assignment => .Some("assign"),
         .Quiz => .Some("quiz"),
         .Board => .Some("courseboard"),
-        .Post => .None,
+        .Post | .File => .None,
     }
 }
 
@@ -108,6 +108,7 @@ priv fn Want.accepts(w: Want, r: Ref) -> bool {
     match r {
         .Course { .. } => false,
         .Post { .. } => w is .Post,
+        .Module { kind, .. } if w is .File => kind == "resource" || kind == "coursefile",
         .Module { kind, .. } => w.module() == Option.Some(kind.clone()),
     }
 }
