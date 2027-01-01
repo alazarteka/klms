@@ -1,0 +1,248 @@
+/// Every command and argument.
+namespace klms.app
+
+/// `--max-bytes`.
+@derive(Copy, Eq)
+pub struct PreviewBytes { pub count: u64 }
+
+impl cli.Value for PreviewBytes {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        PreviewBytes { count: klms.shell.bounded(klms.shell.last(texts), 1, 1_048_576, "max-bytes")? }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+@derive(Copy, Eq)
+pub struct Seconds { pub count: u64 }
+
+impl cli.Value for Seconds {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        Seconds { count: klms.shell.bounded(klms.shell.last(texts), 1, 120, "timeout")? }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+@derive(Copy, Eq)
+pub struct Year { pub number: u64 }
+
+impl cli.Value for Year {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        Year { number: klms.shell.bounded(klms.shell.last(texts), 1900, 9999, "year")? }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+@derive(cli.Value, Copy, Eq)
+pub enum Semester { Spring, Summer, Fall, Winter }
+
+@derive(cli.Value, Copy, Eq)
+pub enum MethodArg { Easy, Password }
+
+@derive(cli.Value, Copy, Eq)
+pub enum FactorArg { Email, Sms }
+
+@derive(cli.Command)
+pub struct LoginArgs {
+    @cli.Command(value_name: "ID", help: "KAIST ID or email to sign in as; switches the remembered account.", conflicts: "code")
+    user: Option<str>
+    @cli.Command(help: "KAIST sign-in method (default: the remembered one, else easy).", conflicts: "code")
+    method: Option<MethodArg>
+    @cli.Command(help: "Where password login sends its six-digit code (default: the remembered one, else email). Applies only to password login.", conflicts: "code")
+    second_factor: Option<FactorArg>
+    @cli.Command(help: "Remember the password after a successful password login, in the macOS keychain or the Linux Secret Service. Needs a terminal.", conflicts: "code")
+    remember_password: bool
+    @cli.Command(help: "With --remember-password where there is no OS keyring, store the password in a plaintext file readable only by you.", require: "remember_password", conflicts: "code")
+    insecure_storage: bool
+    @cli.Command(value_name: "CODE", help: "Finish a password login with the six-digit CODE sent by the previous `klms auth login`. The pending login expires after 5 minutes and is deleted once KAIST answers; NETWORK_ERROR keeps it for a retry.")
+    code: Option<str>
+}
+
+@derive(cli.Command)
+pub enum AuthVerb {
+    /// Sign in through KAIST SSO and save a private session (prompts; secrets are never flags).
+    Login(LoginArgs)
+    /// Delete the local session file only (remembered login stays; other KAIST sessions are unaffected).
+    Logout
+    /// Delete the remembered login and any stored password.
+    Forget
+    /// Report non-secret session metadata and the remembered login.
+    Status
+    /// Ask KLMS for the server-reported time remaining (may itself refresh the timer).
+    TimeLeft
+    /// Refresh the session timer if still valid (safe to retry; cannot revive an expired session).
+    Extend
+}
+
+@derive(cli.Command)
+pub struct ScopeArgs {
+    @cli.Command(help: "Include all enrolled courses, including past semesters; never changes the dashboard.", conflicts: "year semester")
+    all: bool
+    @cli.Command(help: "Filter all enrolled courses to this year; requires --semester.", require: "semester")
+    year: Option<Year>
+    @cli.Command(help: "Filter by the term encoded in course metadata; unknown terms are excluded.", require: "year")
+    semester: Option<Semester>
+    list: klms.shell.ListArgs
+}
+
+@derive(cli.Command)
+pub enum CoursesVerb {
+    /// List dashboard courses, or explicitly discover historical enrolled courses.
+    List(ScopeArgs)
+    /// Return matching courses without guessing.
+    Resolve {
+        @cli.Command(positional: true, value_name: "QUERY", help: "Title, code, or fragment to match; returns every match.")
+        query: klms.shell.Query
+        scope: ScopeArgs
+    }
+    /// Show one course by numeric id, code, or unambiguous title fragment.
+    Show {
+        @cli.Command(positional: true, value_name: "COURSE", help: "Course ref (course:ID), numeric id, exact code or title, or an unambiguous fragment. Ambiguous matches are listed, never guessed.")
+        course: klms.shell.Query
+    }
+}
+
+@derive(cli.Command)
+pub enum ActivitiesVerb {
+    /// List the visible activities in a course.
+    List {
+        of: klms.shell.CourseArg
+        @cli.Command(value_name: "N", help: "Only activities in this course week number, as shown in the week field.")
+        week: Option<u64>
+        @cli.Command(value_name: "KIND", help: "Moodle module name, case-insensitive (assign, quiz, resource, courseboard, vod, lti, panopto).")
+        kind: Option<str>
+        list: klms.shell.ListArgs
+    }
+}
+
+@derive(cli.Command)
+pub struct InCourse {
+    of: klms.shell.CourseArg
+    list: klms.shell.ListArgs
+}
+
+@derive(cli.Command)
+pub enum WorkVerb {
+    /// List this resource type in a course.
+    List(InCourse)
+    /// Show one resource by canonical ref, numeric id, or same-origin URL.
+    Show {
+        @cli.Command(positional: true, value_name: "REF", help: "Canonical assignment/quiz ref, a same-origin module URL, or numeric id.")
+        target: str
+    }
+}
+
+@derive(cli.Command)
+pub enum CalendarVerb {
+    /// List upcoming scheduled calendar events (omits unscheduled notices and unread posts).
+    List(klms.shell.ListArgs)
+}
+
+@derive(cli.Command)
+pub enum BoardsVerb {
+    /// List course boards.
+    List(InCourse)
+    /// List posts by canonical board ref, module id, or URL.
+    Posts {
+        @cli.Command(positional: true, value_name: "BOARD", help: "Board ref (board:ID), a module id from `boards list`, or a same-origin board URL.")
+        board: str
+        list: klms.shell.ListArgs
+    }
+    /// Show a post by canonical ref or same-origin article URL.
+    Show {
+        @cli.Command(positional: true, value_name: "BOARD_POST", help: "board-post:BOARD:POST ref or a same-origin article URL.")
+        post: str
+    }
+}
+
+@derive(cli.Command)
+pub enum NoticesVerb {
+    /// List posts from the course notice board.
+    List(InCourse)
+    /// Show a notice by the reference returned from `notices list`.
+    Show {
+        @cli.Command(positional: true, value_name: "NOTICE", help: "board-post:BOARD:POST ref from `notices list`.")
+        notice: str
+    }
+}
+
+@derive(cli.Command)
+pub enum FilesVerb {
+    /// List file-like activities in a course.
+    List(InCourse)
+    /// Download a file ref or same-origin KLMS URL without overwriting.
+    Download {
+        @cli.Command(positional: true, value_name: "FILE_REF_OR_URL", help: "file:ID from `files list`, or a same-origin pluginfile.php URL; third-party links are rejected.")
+        source: str
+        @cli.Command(value_name: "PATH", help: "New file path to create (absolute recommended); the parent must exist. An existing path is CONFIG_ERROR (exit 40); never overwrites.")
+        out: str
+    }
+}
+
+@derive(cli.Command)
+pub enum ReportVerb {
+    /// Show this report for a course.
+    Show(klms.shell.CourseArg)
+}
+
+@derive(cli.Command)
+pub enum RequestVerb {
+    /// GET a same-origin path or URL; bounded preview with heuristic redaction (last resort; prefer typed commands).
+    Get {
+        @cli.Command(positional: true, value_name: "PATH", help: "Same-origin path or URL, GET only. Only allowlisted read paths are accepted; query keys such as action, delete, confirm, logout, and secret-bearing parameters are refused.")
+        path: str
+        @cli.Command(value_name: "N", default: "65536", help: "Preview byte cap (1-1048576).")
+        max_bytes: PreviewBytes
+    }
+}
+
+/// Every command. The last two come from the `klms.agenda` extension.
+@derive(cli.Command)
+pub enum Verb {
+    /// Check configuration and the live session with one dashboard read (may refresh the timer).
+    Doctor
+    /// Sign in, inspect, or extend the KLMS session.
+    Auth(AuthVerb)
+    /// Show dashboard courses and upcoming items.
+    Dashboard(klms.shell.ListArgs)
+    /// Discover, resolve, or inspect courses.
+    Courses(CoursesVerb)
+    /// List the typed weekly structure of a course.
+    Activities(ActivitiesVerb)
+    /// List or inspect assignments.
+    Assignments(WorkVerb)
+    /// List or inspect quizzes.
+    Quizzes(WorkVerb)
+    /// List upcoming calendar events.
+    Calendar(CalendarVerb)
+    /// List boards and inspect their posts.
+    Boards(BoardsVerb)
+    /// List course notices and inspect their content.
+    Notices(NoticesVerb)
+    /// List or download course files.
+    Files(FilesVerb)
+    /// Show the grade report for a course.
+    Grades(ReportVerb)
+    /// Show the attendance report for a course.
+    Attendance(ReportVerb)
+    /// Preview a known same-origin HTML or JSON read (repair hatch).
+    Request(RequestVerb)
+    /// Show items scheduled for today in Korea time.
+    Today(klms.agenda.TodayArgs)
+    /// Show scheduled items through a bounded future window.
+    Upcoming(klms.agenda.UpcomingArgs)
+}
+
+/// Fast, agent-friendly, read-only access to KAIST KLMS. Human output is the default; --json emits one versioned document for agents and scripts.
+@derive(cli.Command)
+pub struct Line {
+    @cli.Command(help: "Emit one JSON envelope on stdout (errors on stderr). Put it before the command.")
+    json: bool
+    @cli.Command(value_name: "SECONDS", default: "20", help: "Time limit for each request, in seconds (1-120), covering its redirects and the body read.")
+    timeout: Seconds
+    @cli.Command(value_name: "URL", hidden: true, env: "KLMS_BASE_URL", default: "https://klms.kaist.ac.kr", help: "KLMS origin. HTTP is accepted only for loopback tests.")
+    base_url: str
+    verb: Verb
+}

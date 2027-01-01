@@ -1,0 +1,9 @@
+/// `klms` without TLS: it can talk to a test server on this computer and to nothing else.
+Package {
+    name: "klms.loopback"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "klms.app", source: .Workspace, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

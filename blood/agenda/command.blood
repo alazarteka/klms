@@ -1,0 +1,99 @@
+/// The agenda on the command line. A distribution adds these two argument types to its own
+/// grammar and calls `today` and `upcoming`.
+namespace klms.agenda
+
+/// Row kinds, lower-case.
+@derive(Eq)
+pub struct Kinds { pub names: Vec<str> }
+
+impl cli.Value for Kinds {
+    fn kind() -> cli.Kind { .Many }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        let names: Vec<str> = []
+        for text in texts {
+            for part in text.split(",") {
+                let name = klms.text.lower(klms.text.trim(part))
+                if !is_kind(name) {
+                    fail klms.shell.bad(text, "invalid kind ${klms.text.quoted(part)}: use a module name such as assign or quiz")
+                }
+                names.push(name)
+            }
+        }
+        Kinds { names }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+priv fn is_kind(name: str) -> bool {
+    for b in std.bytes.of_str(name) { if !std.text.is_ascii_alnum(b) && b != '_' { return false } }
+    name != ""
+}
+
+/// A number of days, as `7` or `7d`.
+@derive(Copy, Eq)
+pub struct Days { pub count: u64 }
+
+impl cli.Value for Days {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        let text = klms.shell.last(texts)
+        let n = std.num.parse_u64(klms.text.before(text, "d") ?? text.clone()) catch {
+            _ => fail klms.shell.bad(text, "through must be a day count such as 7d"),
+        }
+        if n < 1 || n > 90 { fail klms.shell.bad(text, "through must be between 1d and 90d") }
+        Days { count: n }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Which rows to show, and how many.
+@derive(cli.Command)
+pub struct Filter {
+    @cli.Command(value_name: "COURSE", help: "Restrict results to one course (course ref, id, code, or fragment).")
+    course: Option<str>
+    @cli.Command(value_name: "KIND", help: "Only rows of this kind (repeat or comma-separate), matched against each row's `kind`. Common kinds: assign, quiz, courseboard, resource, coursefile, page, folder, url, vod, lti, panopto, event; any other Moodle module name also works. Case-insensitive. A kind that matches no row in the range adds a warning listing the kinds present.")
+    kind: Kinds
+    list: klms.shell.ListArgs
+}
+
+@derive(cli.Command)
+pub struct TodayArgs { filter: Filter }
+
+@derive(cli.Command)
+pub struct UpcomingArgs {
+    @cli.Command(value_name: "Nd", default: "7d", help: "Days ahead to include, today onward (1-90; default 7d). Accepts 7 or 7d.")
+    through: Days
+    filter: Filter
+}
+
+pub fn today(a: TodayArgs) -> klms.shell.Shown needs { klms.Listing, std.sys.Clock } fails { klms.Failure } {
+    show("today", a.filter, 0)?
+}
+
+pub fn upcoming(a: UpcomingArgs) -> klms.shell.Shown needs { klms.Listing, std.sys.Clock } fails { klms.Failure } {
+    show("upcoming", a.filter, a.through.count)?
+}
+
+priv fn show(command: str, filter: Filter, days: u64) -> klms.shell.Shown needs { klms.Listing, std.sys.Clock } fails { klms.Failure } {
+    let kinds = filter.kind.names.clone()
+    let a = agenda(filter.course, kinds, days)?
+    let one_day = a.from == a.through
+    let span = if one_day { "for ${a.from}" } else { "from ${a.from} through ${a.through}" }
+    let nothing = if kinds.len() == 0 { "Nothing scheduled $span." } else {
+        "Nothing of kind ${std.text.join(kinds, ", ")} scheduled $span."
+    }
+    let title = if one_day { "Today (${a.from})" } else { "Upcoming (${a.from} through ${a.through})" }
+    let out = klms.shell.Shown.list(command, klms.Rows.all(a.events.clone()), filter.list.limit.rows, { rows, total =>
+        if rows.len() == 0 { nothing.clone() } else {
+            klms.shell.body(rows, total, title, " items", "WHEN\tREF\tCOURSE\tTITLE", { e => klms.shell.event(e) })
+        }
+    })
+    if a.unmatched.len() > 0 {
+        let present = if a.present.len() == 0 { "none" } else { std.text.join(a.present, ", ") }
+        out.warnings.push("--kind ${std.text.join(a.unmatched, ", ")} matched no calendar row $span (kinds present: $present)")
+    }
+    if a.undated > 0 {
+        out.warnings.push("${a.undated} calendar event(s) have no date and are not shown; see `klms calendar list`")
+    }
+    out
+}

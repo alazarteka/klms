@@ -1,0 +1,111 @@
+/// One command's answer, for a person and for a program at once.
+namespace klms.shell
+
+pub const SCHEMA_VERSION: str = "5"
+
+/// How much of a list was shown.
+@derive(std.Json, Eq, Show)
+pub struct Meta {
+    pub returned: u64
+    pub limit: u64
+    /// Every row there is was shown.
+    pub complete: bool
+    pub total: Option<u64>
+    pub next_cursor: Option<str>
+    pub fresh_through: Option<i64>
+    /// KLMS itself showed every row, whatever the limit then cut.
+    pub source_complete: Option<bool>
+}
+
+pub struct Shown {
+    /// The command's name in the JSON answer, such as `courses.list`.
+    pub command: str
+    /// The answer as one encoded JSON value.
+    pub data: str
+    pub human: str
+    pub warnings: Vec<str>
+    pub meta: Option<Meta>
+}
+
+pub fn Shown.of<T: std.Json>(command: str, data: T, move human: str) -> Shown {
+    Shown { command: command.clone(), data: std.json.encode(data), human, warnings: [], meta: .None }
+}
+
+/// The first `limit` rows, drawn by `draw(rows, how many there were)`.
+pub fn Shown.list<T: std.Json>(command: str, move rows: klms.Rows<T>, limit: u64, draw: |[T], u64| -> str) -> Shown {
+    let total = rows.items.len()
+    let shown = std.num.min(total, limit)
+    let meta = Meta {
+        returned: shown,
+        limit,
+        complete: rows.complete && shown == total,
+        total: if rows.complete { .Some(total) } else { .None },
+        next_cursor: .None,
+        fresh_through: .None,
+        source_complete: .Some(rows.complete),
+    }
+    let data = "["
+    for i in 0..shown {
+        if i > 0 { data.push(",") }
+        data.push(std.json.encode(rows.items[i]))
+    }
+    data.push("]")
+    Shown { command: command.clone(), data, human: draw(rows.items[0..shown], total), warnings: rows.warnings.clone(), meta: .Some(meta) }
+}
+
+pub fn Shown.json(s: Shown) -> str {
+    let meta = match s.meta { .Some(m) => std.json.encode(m), .None => "null" }
+    "{\"schema_version\":\"$SCHEMA_VERSION\",\"ok\":true,\"command\":${std.json.encode(s.command)},\"data\":${s.data},\"warnings\":${std.json.encode(s.warnings)},\"meta\":$meta}"
+}
+
+/// A failure as the JSON document a program reads from standard error.
+pub fn failure_json(f: klms.Failure) -> str {
+    let out = "{\"schema_version\":\"$SCHEMA_VERSION\",\"ok\":false,\"error\":${failure_body(f)}}"
+    out
+}
+
+pub fn failure_body(f: klms.Failure) -> str {
+    let details = match f.details { .Some(d) => ",\"details\":$d", .None => "" }
+    "{\"code\":\"${f.code.name()}\",\"message\":${std.json.encode(f.message)},\"hint\":${std.json.encode(f.hint)},\"retryable\":${f.code is .NetworkError}$details}"
+}
+
+// ---- text for a person ----
+
+/// `TITLE — showing N of TOTAL`, the column names, then one line for each row.
+pub fn body<T>(rows: [T], total: u64, title: str, unit: str, columns: str, line: |T| -> str) -> str {
+    let out = "$title — showing ${rows.len()} of $total$unit\n$columns"
+    for r in rows {
+        out.push("\n")
+        out.push(line(r))
+    }
+    out
+}
+
+/// `body`, or `No <title> found.`
+pub fn table<T>(rows: [T], total: u64, title: str, columns: str, line: |T| -> str) -> str {
+    if rows.len() == 0 { return "No ${title.lower()} found." }
+    body(rows, total, title, "", columns, line)
+}
+
+pub fn row(cells: Vec<str>) -> str { std.text.join(cells, "\t") }
+
+pub fn cell(value: Option<str>, otherwise: str) -> str {
+    match value { .Some(v) => v.clone(), .None => otherwise.clone() }
+}
+
+/// One calendar line.
+pub fn event(e: klms.CalendarEvent) -> str {
+    row([cell(e.starts_at, "unknown"), cell(e.reference, "-"), cell(e.course, "-"), e.title.clone()])
+}
+
+/// KLMS text must not move the cursor, hide text or reverse its direction.
+pub fn printable(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let control = c < ' ' && c != '\n' && c != '\t' || c >= '\u{7f}' && c <= '\u{9f}'
+        let direction = c == '\u{61c}' || c == '\u{200e}' || c == '\u{200f}'
+            || c >= '\u{202a}' && c <= '\u{202e}' || c >= '\u{2066}' && c <= '\u{2069}'
+        if !control && !direction { out.push_char(c) }
+    }
+    out
+}

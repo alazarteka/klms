@@ -1,0 +1,63 @@
+/// What is saved on this computer, without any secret.
+namespace klms.live
+
+@derive(std.Json, Eq, Show)
+pub struct Remembered {
+    pub username: str
+    pub method: str
+    pub second_factor: Option<str>
+    /// `none`, `keychain`, `secret-service` or `plaintext-file`.
+    pub password_backend: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Status {
+    pub configured: bool
+    pub source: str
+    pub path: str
+    pub cookie_count: u64
+    pub device_count: u64
+    pub created_at: Option<u64>
+    pub remembered: Option<Remembered>
+    @std.Json(omit_empty)
+    pub remembered_error: Option<str>
+}
+
+pub fn Status.of(places: Places, session: Option<Saved>) -> Status needs { std.sys.Fs } {
+    let error: Option<str> = .None
+    let found: Option<Identity> = load_identity(places.identity()) catch {
+        f => {
+            error = .Some(f.message)
+            .None
+        },
+    }
+    let remembered: Option<Remembered> = match found {
+        .Some(who) => {
+            let second_factor: Option<str> = match who.factor { .Some(f) => .Some(f.name()), .None => .None }
+            .Some(Remembered {
+                username: who.username.clone(),
+                method: who.method.name(),
+                second_factor,
+                password_backend: who.vault ?? "none",
+            })
+        },
+        .None => .None,
+    }
+    let out = Status {
+        configured: false,
+        source: "owned-session",
+        path: places.session(),
+        cookie_count: 0,
+        device_count: 0,
+        created_at: .None,
+        remembered,
+        remembered_error: error,
+    }
+    if session is .Some(s) {
+        out.configured = true
+        out.cookie_count = s.cookies.len()
+        out.device_count = s.devices.len()
+        out.created_at = .Some(s.created_at)
+    }
+    out
+}

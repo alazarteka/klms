@@ -1,0 +1,7 @@
+/// What every command-line extension shares: how an answer is shown and the arguments commands
+/// have in common. Holds no authority.
+Package {
+    name: "klms.shell"
+    caps: []
+    deps: [Dep { name: "klms", source: .Workspace, caps: [] }]
+}

@@ -1,0 +1,98 @@
+/// From the command line to an exit status.
+namespace klms.app
+
+/// The name of a closed set of services a whole run uses.
+priv fn run(line: Line) -> klms.shell.Shown
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, http.Tls }
+    fails { klms.Failure } {
+    let site = klms.Site.parse(line.base_url)?
+    let timeout_ms = line.timeout.count * 1000
+    let proxies = klms.live.Proxies.from_env()
+    provide { klms.live.Wire.Dial(proxies), klms.live.Prompt.Terminal(line.json) } {
+        if line.verb is .Auth(.Login(a)) { return login(klms.live.Desk.at(site.url, timeout_ms)?, a, line.json)? }
+        if line.verb is .Auth(.Logout) { return logout(klms.live.Places.from_env()?) }
+        if line.verb is .Auth(.Forget) { return forget(klms.live.Desk.at(site.url, timeout_ms)?) }
+        let places = klms.live.Places.from_env()?
+        let session = klms.live.load_session(places.session(), site.url)?
+        if line.verb is .Auth(.Status) { return status(klms.live.Status.of(places, session)) }
+        let cookie: Option<str> = match session { .Some(s) => s.header(), .None => .None }
+        let nobody = klms.Failure.new(.AuthRequired, "no usable KLMS session was found")
+        if line.verb is .Doctor {
+            let auth = klms.live.Status.of(places, session)
+            let probe: Result<str, klms.Failure> = match cookie {
+                .None => .Err(nobody),
+                .Some(c) => provide { klms.live.Portal(klms.live.Door.new(site, c, timeout_ms)) } {
+                    try klms.Listing.list(.Dashboard)
+                }.map({ move page => klms.link.display(page.url) }),
+            }
+            return doctor(site, auth, probe)?
+        }
+        let c = cookie ?? fail nobody
+        provide { klms.live.Portal(klms.live.Door.new(site, c, timeout_ms)) } { answer(line.verb)? }
+    }
+}
+
+priv fn print(s: klms.shell.Shown, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json { return std.sys.Stdio.write_out("${s.json()}\n")? }
+    std.sys.Stdio.write_out("${klms.shell.printable(s.human)}\n")?
+    for w in s.warnings { std.sys.Stdio.eprintln("warning: ${klms.shell.printable(w)}") }
+}
+
+priv fn complain(f: klms.Failure, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json { std.sys.Stdio.eprintln(klms.shell.failure_json(f)) } else {
+        std.sys.Stdio.eprintln("error [${f.code.name()}]: ${klms.shell.printable(f.message)}")
+        if f.hint is .Some(hint) { std.sys.Stdio.eprintln("hint: ${klms.shell.printable(hint)}") }
+    }
+    f.code.exit_status()
+}
+
+@derive(std.Json)
+priv struct HelpText { text: str }
+
+@derive(std.Json)
+priv struct VersionText {
+    name: str
+    version: str
+}
+
+/// Help, the version, or a refused command line, in the form that was asked for.
+priv fn explain(move u: cli.Usage, json: bool) -> u8 needs { std.sys.Stdio } {
+    let text = u.message.clone()
+    if u.kind is .Help { level } && level is .Long && u.usage.contains("klms auth login") { text.push("\n$LOGIN_NOTES\n") }
+    if !json {
+        if u.code == 0 {
+            let _ = try std.sys.Stdio.write_out(text)
+        } else { std.sys.Stdio.eprintln(klms.text.before(text, "\n") ?? text.clone()) }
+        return u.code
+    }
+    let shown = match u.kind {
+        .Error { .. } => return complain(klms.usage(text), true),
+        .Version => klms.shell.Shown.of("version", VersionText { name: "klms", version: klms.VERSION.clone() }, ""),
+        .Completion { .. } => klms.shell.Shown.of("completions", HelpText { text }, ""),
+        .Help { .. } => klms.shell.Shown.of("help", HelpText { text }, ""),
+    }
+    let _ = try print(shown, true)
+    0
+}
+
+/// Whether `--json` was asked for, even on a line that cannot be parsed.
+priv fn wants_json(args: [str]) -> bool {
+    for a in args {
+        if a == "--" { return false }
+        if a == "--json" { return true }
+    }
+    false
+}
+
+/// The whole program, over whatever network and terminal the caller provides.
+pub fn start() -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, http.Tls } {
+    let args = std.os.args()
+    let json = wants_json(args)
+    let spec = cli.with_version(cli.describe<Line>("klms"), "klms ${klms.VERSION}")
+    if args.contains("--help") { spec = cli.with_after_help(move spec, OVERVIEW) }
+    let line = try { cli.Command.decode<Line>(cli.match_env_bytes(move spec)?, cli.ROOT_CMD)? } catch { u => return explain(u, json) }
+    let shown = run(line) catch { f => return complain(f, line.json) }
+    print(shown, line.json) catch { _ => return 1 }
+    0
+}

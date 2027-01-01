@@ -1,0 +1,10 @@
+/// `klms today` and `klms upcoming`: an extension. It can read the calendar and the course list
+/// and the clock, and nothing else.
+Package {
+    name: "klms.agenda"
+    caps: []
+    deps: [
+        Dep { name: "klms", source: .Workspace, caps: [] }
+        Dep { name: "klms.shell", source: .Workspace, caps: [] }
+    ]
+}

@@ -1,0 +1,246 @@
+/// What each command answers, in words and as data. Every function needs only the kind of access
+/// its command uses.
+namespace klms.app
+
+priv fn cell(v: Option<str>, otherwise: str) -> str { klms.shell.cell(v, otherwise) }
+
+priv fn course_line(c: klms.Course) -> str {
+    klms.shell.row([c.reference.clone(), cell(c.code, "-"), c.title.clone()])
+}
+
+priv fn dashboard(limit: u64) -> klms.shell.Shown needs { klms.Listing } fails { klms.Failure } {
+    let d = klms.dashboard()?
+    d.courses.truncate(limit)
+    d.upcoming.truncate(limit)
+    d.courses_complete = d.courses.len() == d.course_count
+    d.upcoming_complete = d.upcoming.len() == d.upcoming_count
+    let out = "${d.term ?? "Current dashboard"} — ${d.course_count} courses, ${d.upcoming_count} upcoming\n\nCourses:\nREF\tCODE\tTITLE"
+    for c in d.courses { out.push("\n${course_line(c)}") }
+    if !d.courses_complete { out.push("\n[Showing ${d.courses.len()} of ${d.course_count} courses]") }
+    out.push("\n\nUpcoming:")
+    if d.upcoming.len() == 0 { out.push("\nNone shown on the dashboard.") }
+    for u in d.upcoming { out.push("\n${u.title}\t${u.url}") }
+    if d.upcoming.len() > 0 && !d.upcoming_complete {
+        out.push("\n[Showing ${d.upcoming.len()} of ${d.upcoming_count} upcoming items]")
+    }
+    klms.shell.Shown.of("dashboard", d, out)
+}
+
+/// Moodle's term codes: 1 spring, 2 summer, 3 fall, 4 winter.
+priv fn scope_of(a: ScopeArgs) -> klms.Courses {
+    if a.all { return .Ever }
+    let .Some(year) = a.year else { return .Current }
+    let .Some(semester) = a.semester else { return .Current }
+    let n: u64 = match semester { .Spring => 1, .Summer => 2, .Fall => 3, .Winter => 4 }
+    .Term { name: "${year.number}-$n" }
+}
+
+priv fn courses(v: CoursesVerb) -> klms.shell.Shown needs { klms.Listing } fails { klms.Failure } {
+    match v {
+        .List(scope) => course_list("courses.list", klms.courses(scope_of(scope))?, scope.list.limit.rows),
+        .Resolve { query, scope } => {
+            let rows = klms.courses(scope_of(scope))?
+            rows.items = klms.matching(rows.items, query.text)
+            course_list("courses.resolve", rows, scope.list.limit.rows)
+        },
+        .Show { course } => {
+            let d = klms.course_detail(klms.find_course(course.text)?)?
+            let who = if d.professors.len() == 0 { "unknown" } else { std.text.join(d.professors, ", ") }
+            let human = "${d.course.title}\nID: ${d.course.id}\nCode: ${cell(d.course.code, "unknown")}\nProfessors: $who\nActivities: ${d.activity_count}\n${d.course.url}"
+            klms.shell.Shown.of("courses.show", d, human)
+        },
+    }
+}
+
+priv fn course_list(name: str, move rows: klms.Rows<klms.Course>, limit: u64) -> klms.shell.Shown {
+    klms.shell.Shown.list(name, rows, limit, { rows, total =>
+        klms.shell.table(rows, total, "Courses", "REF\tCODE\tTITLE", { c => course_line(c) })
+    })
+}
+
+priv fn activity_list(name: str, course: klms.Course, move rows: Vec<klms.Activity>, limit: u64) -> klms.shell.Shown {
+    klms.shell.Shown.list(name, klms.Rows.all(rows), limit, { rows, total =>
+        klms.shell.body(rows, total, course.title, " items", "REF\tTYPE\tWEEK\tTITLE", { a => activity_line(a) })
+    })
+}
+
+priv fn activity_line(a: klms.Activity) -> str {
+    let week = match a.week { .Some(n) => "$n", .None => "-" }
+    klms.shell.row([cell(a.reference, "-"), a.kind.clone(), week, a.title.clone()])
+}
+
+priv fn activities(course: str, week: Option<u64>, kind: Option<str>, limit: u64) -> klms.shell.Shown
+    needs { klms.Listing } fails { klms.Failure } {
+    let c = klms.find_course(course)?
+    let rows: Vec<klms.Activity> = []
+    for a in klms.activities(c)? {
+        if kind is .Some(k) && !klms.text.same(a.kind, k) { continue }
+        if week is .Some(_) && a.week != week { continue }
+        rows.push(a.clone())
+    }
+    activity_list("activities.list", c, rows, limit)
+}
+
+/// Opens one thing and shows its text and links.
+priv fn show(name: str, target: str, want: klms.Want) -> klms.shell.Shown needs { klms.Listing, klms.Opening } fails { klms.Failure } {
+    let r = klms.read(klms.Ref.operand(target, want, klms.Listing.site())?)?
+    let out = "${r.title}\nType: ${r.kind}\nRef: ${cell(r.reference, "-")}\nURL: ${r.url}"
+    if r.text != "" { out.push("\n\n${r.text}") }
+    if r.text_truncated { out.push("\n\n[Detail text truncated]") }
+    if r.links.len() > 0 {
+        out.push("\n\nLinks:")
+        for l in r.links { out.push("\n${l.title}\t${l.url}") }
+    }
+    if r.links_truncated { out.push("\n[Link list truncated]") }
+    klms.shell.Shown.of(name, r, out)
+}
+
+priv fn assignments(v: WorkVerb) -> klms.shell.Shown needs { klms.Listing, klms.Opening } fails { klms.Failure } {
+    match v {
+        .Show { target } => show("assignments.show", target, .Assignment)?,
+        .List(a) => {
+            let rows = klms.Rows.all(klms.assignments(klms.find_course(a.of.course)?)?)
+            klms.shell.Shown.list("assignments.list", rows, a.list.limit.rows, { rows, total =>
+                klms.shell.table(rows, total, "Assignments", "REF\tDUE\tSTATUS\tTITLE", { r =>
+                    klms.shell.row([r.reference.clone(), cell(r.due_at, "unknown"), cell(r.submission_status, "unknown"), r.title.clone()])
+                })
+            })
+        },
+    }
+}
+
+priv fn quizzes(v: WorkVerb) -> klms.shell.Shown needs { klms.Listing, klms.Opening } fails { klms.Failure } {
+    match v {
+        .Show { target } => show("quizzes.show", target, .Quiz)?,
+        .List(a) => {
+            let rows = klms.Rows.all(klms.quizzes(klms.find_course(a.of.course)?)?)
+            klms.shell.Shown.list("quizzes.list", rows, a.list.limit.rows, { rows, total =>
+                klms.shell.table(rows, total, "Quizzes", "REF\tCLOSES\tGRADE\tTITLE", { r =>
+                    klms.shell.row([r.reference.clone(), cell(r.closes_at, "unknown"), cell(r.grade, "-"), r.title.clone()])
+                })
+            })
+        },
+    }
+}
+
+priv fn calendar(limit: u64) -> klms.shell.Shown needs { klms.Listing, std.sys.Clock } fails { klms.Failure } {
+    let page = klms.calendar(klms.date.seoul_today())?
+    let rows = klms.Rows { items: page.events.clone(), complete: page.complete, warnings: [] }
+    let out = klms.shell.Shown.list("calendar.list", rows, limit, { rows, total =>
+        if rows.len() == 0 { "No upcoming calendar events found." } else {
+            klms.shell.table(rows, total, "Calendar", "WHEN\tREF\tCOURSE\tTITLE", { e => klms.shell.event(e) })
+        }
+    })
+    if page.skipped > 0 {
+        out.warnings.push("${page.skipped} calendar event(s) skipped: no unambiguous header/footer action link")
+    }
+    out
+}
+
+priv fn boards(v: BoardsVerb) -> klms.shell.Shown needs { klms.Listing, klms.Opening } fails { klms.Failure } {
+    match v {
+        .List(a) => {
+            let c = klms.find_course(a.of.course)?
+            let rows: Vec<klms.Activity> = []
+            for row in klms.activities(c)? { if klms.text.same(row.kind, "courseboard") { rows.push(row.clone()) } }
+            activity_list("boards.list", c, rows, a.list.limit.rows)
+        },
+        .Posts { board, list } => {
+            let .Module { id, .. } = klms.Ref.operand(board, .Board, klms.Listing.site())? else {
+                fail klms.usage("resource reference does not identify this command's resource kind")
+            }
+            klms.shell.Shown.list("boards.posts", klms.board_posts(id)?, list.limit.rows, { rows, total =>
+                klms.shell.table(rows, total, "Board posts", "REF\tPOSTED\tTITLE", { r =>
+                    klms.shell.row([cell(r.reference, "-"), cell(r.posted, "-"), r.title.clone()])
+                })
+            })
+        },
+        .Show { post } => show("boards.show", post, .Post)?,
+    }
+}
+
+priv fn notices(v: NoticesVerb) -> klms.shell.Shown needs { klms.Listing, klms.Opening } fails { klms.Failure } {
+    match v {
+        .Show { notice } => show("notices.show", notice, .Post)?,
+        .List(a) => {
+            let rows = klms.notices(klms.find_course(a.of.course)?)?
+            klms.shell.Shown.list("notices.list", rows, a.list.limit.rows, { rows, total =>
+                klms.shell.table(rows, total, "Notices", "POSTED\tREF\tTITLE", { r =>
+                    klms.shell.row([cell(r.posted_at, r.posted_text ?? "unknown"), r.reference.clone(), r.title.clone()])
+                })
+            })
+        },
+    }
+}
+
+priv fn files(v: FilesVerb) -> klms.shell.Shown needs { klms.Listing, klms.Files } fails { klms.Failure } {
+    match v {
+        .List(a) => {
+            let rows = klms.Rows.all(klms.files(klms.find_course(a.of.course)?)?)
+            klms.shell.Shown.list("files.list", rows, a.list.limit.rows, { rows, total =>
+                if rows.len() == 0 { "No course files found." } else {
+                    klms.shell.table(rows, total, "Files", "REF\tTYPE\tDOWNLOAD\tTITLE", { r =>
+                        klms.shell.row([cell(r.reference, "-"), r.kind.clone(), if r.downloadable { "yes" } else { "no" }, r.title.clone()])
+                    })
+                }
+            })
+        },
+        .Download { source, out } => {
+            let saved = klms.Files.save(source, out)?
+            let shown = klms.shell.Shown.of("files.download", saved.data, "Downloaded ${saved.data.bytes} bytes to ${saved.data.path}")
+            shown.warnings = saved.warnings.clone()
+            shown
+        },
+    }
+}
+
+priv fn report(name: str, course: klms.Course, r: klms.Report) -> klms.shell.Shown {
+    let out = "${course.title} — ${r.rows.len()} rows"
+    if r.headers.len() > 0 { out.push("\n${klms.shell.row(r.headers)}") }
+    for line in r.rows { out.push("\n${klms.shell.row(line)}") }
+    klms.shell.Shown.of(name, r, out)
+}
+
+priv fn preview(path: str, max_bytes: u64) -> klms.shell.Shown needs { klms.Raw } fails { klms.Failure } {
+    let p = klms.preview(path, max_bytes)?
+    let out = klms.shell.Shown.of("request.get", p, p.body.clone())
+    out.warnings.push("Preview redaction is heuristic and may miss sensitive data.")
+    out
+}
+
+priv fn session_time(extend: bool) -> klms.shell.Shown needs { klms.Session } fails { klms.Failure } {
+    let t = klms.Session.time(extend)?
+    let human = "Session time remaining: ${t.remaining}${if extend { " (extended)" } else { "" }}"
+    let out = klms.shell.Shown.of(if extend { "auth.extend" } else { "auth.time-left" }, t, human)
+    out.warnings.push("A dashboard request was needed to discover the session key and may have refreshed KLMS activity time.")
+    out
+}
+
+/// The commands that read KLMS as a signed-in person.
+pub fn answer(v: Verb) -> klms.shell.Shown
+    needs { klms.Listing, klms.Opening, klms.Session, klms.Files, klms.Raw, std.sys.Clock } fails { klms.Failure } {
+    match v {
+        .Dashboard(a) => dashboard(a.limit.rows)?,
+        .Courses(v) => courses(v)?,
+        .Activities(.List { of, week, kind, list }) => activities(of.course, week, kind, list.limit.rows)?,
+        .Assignments(v) => assignments(v)?,
+        .Quizzes(v) => quizzes(v)?,
+        .Calendar(.List(a)) => calendar(a.limit.rows)?,
+        .Boards(v) => boards(v)?,
+        .Notices(v) => notices(v)?,
+        .Files(v) => files(v)?,
+        .Grades(.Show(a)) => {
+            let c = klms.find_course(a.course)?
+            report("grades.show", c, klms.grades(c)?)
+        },
+        .Attendance(.Show(a)) => {
+            let c = klms.find_course(a.course)?
+            report("attendance.show", c, klms.attendance(c)?)
+        },
+        .Request(.Get { path, max_bytes }) => preview(path, max_bytes.count)?,
+        .Auth(v) => session_time(v is .Extend)?,
+        .Today(a) => klms.agenda.today(a)?,
+        .Upcoming(a) => klms.agenda.upcoming(a)?,
+        .Doctor => fail klms.Failure.new(.InternalError, "doctor runs before sign-in is checked"),
+    }
+}

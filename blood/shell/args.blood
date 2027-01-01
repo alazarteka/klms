@@ -1,0 +1,50 @@
+/// Arguments that mean the same in every command.
+namespace klms.shell
+
+/// A whole number between two bounds, or an error that names them.
+pub fn bounded(text: str, low: u64, high: u64, name: str) -> u64 fails { cli.ValueError } {
+    let n = std.num.parse_u64(text) catch { _ => fail bad(text, "$name must be an integer") }
+    if n < low || n > high { fail bad(text, "$name must be between $low and $high") }
+    n
+}
+
+pub fn bad(text: str, move detail: str) -> cli.ValueError { cli.ValueError { text: text.clone(), detail } }
+
+/// The last text given; the command line always supplies at least a default.
+pub fn last(texts: Vec<str>) -> str { if texts.len() == 0 { "" } else { texts[texts.len() - 1].clone() } }
+
+/// How many rows to show.
+@derive(Copy, Eq)
+pub struct Limit { pub rows: u64 }
+
+impl cli.Value for Limit {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { Limit { rows: bounded(last(texts), 1, 1000, "limit")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Words naming a course; never blank.
+@derive(Eq)
+pub struct Query { pub text: str }
+
+impl cli.Value for Query {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        let text = last(texts)
+        if klms.text.trim(text) == "" { fail bad(text, "course query must not be empty") }
+        Query { text }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+@derive(cli.Command)
+pub struct ListArgs {
+    @cli.Command(value_name: "N", default: "100", help: "Maximum rows (1-1000; default 100). meta.complete=false means rows were cut by --limit or KLMS returned an incomplete list.")
+    pub limit: Limit
+}
+
+@derive(cli.Command)
+pub struct CourseArg {
+    @cli.Command(value_name: "COURSE", help: "Course ref (course:ID), numeric id, exact code or title, or an unambiguous fragment. Ambiguous matches are listed, never guessed.")
+    pub course: str
+}

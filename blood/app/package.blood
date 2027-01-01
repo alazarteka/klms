@@ -1,0 +1,13 @@
+/// The klms command line: which commands there are, and how each answer is worded. This package is
+/// the distribution: an extension joins by adding its arguments to `Verb` and a line to `run`.
+Package {
+    name: "klms.app"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "klms", source: .Workspace, caps: [] }
+        Dep { name: "klms.shell", source: .Workspace, caps: [] }
+        Dep { name: "klms.agenda", source: .Workspace, caps: [] }
+        Dep { name: "klms.live", source: .Workspace, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

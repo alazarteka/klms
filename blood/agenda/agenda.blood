@@ -1,0 +1,49 @@
+/// What is scheduled between today and some days ahead, in Korea time.
+namespace klms.agenda
+
+pub struct Agenda {
+    pub from: str
+    pub through: str
+    /// Sorted by time.
+    pub events: Vec<klms.CalendarEvent>
+    /// Kinds that were asked for and matched nothing.
+    pub unmatched: Vec<str>
+    /// Kinds there were.
+    pub present: Vec<str>
+    /// Calendar entries without a date, which are not shown.
+    pub undated: u64
+}
+
+/// Reads the calendar once. `kinds` are lower-case; none means every kind. Refuses rather than
+/// answer from a calendar page it could not read completely.
+pub fn agenda(course: Option<str>, kinds: Vec<str>, days: u64) -> Agenda needs { klms.Listing, std.sys.Clock } fails { klms.Failure } {
+    let only: Option<str> = match course { .Some(query) => .Some(klms.find_course(query)?.id.clone()), .None => .None }
+    let today = klms.date.seoul_today()
+    let from = std.time.format_date(today)
+    let through = std.time.format_date(std.time.add_days(today, days.to_i64()))
+    let page = klms.calendar(today)?
+    if !page.complete || page.unparsed_times > 0 {
+        fail klms.shape("cannot build a complete agenda from the current calendar page")
+    }
+    if only is .Some(_) && page.missing_courses > 0 {
+        fail klms.shape("cannot apply a course filter because a calendar event has no course identity")
+    }
+    let events: Vec<klms.CalendarEvent> = []
+    let seen: std.Set<str> = std.Set.new()
+    for e in page.events {
+        let at = e.starts_at ?? ""
+        if at.len() < 10 || at[0..10] < from || at[0..10] > through { continue }
+        if only is .Some(id) && e.course_id != Option.Some(id.clone()) { continue }
+        let kind = klms.text.lower(e.kind)
+        seen.insert(kind.clone())
+        if kinds.len() == 0 || kinds.contains(kind) { events.push(e.clone()) }
+    }
+    events.sort_by_key({ e => e.starts_at.clone() })
+    let present: Vec<str> = []
+    for k in seen.items_view() { present.push(k.clone()) }
+    present.sort()
+    let unmatched: Vec<str> = []
+    for k in kinds { if !seen.contains(k) && !unmatched.contains(k) { unmatched.push(k.clone()) } }
+    unmatched.sort()
+    Agenda { from, through, events, unmatched, present, undated: page.undated }
+}

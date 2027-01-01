@@ -1,0 +1,147 @@
+/// The commands about the sign-in itself, which run without a usable session.
+namespace klms.app
+
+/// The person at a terminal. Questions go to standard error, so standard output stays one answer.
+pub layer klms.live.Prompt.Terminal(quiet: bool): klms.live.Prompt needs { std.sys.Stdio, std.sys.Tty } {
+    fn is_there() -> bool { std.sys.Stdio.is_tty(0) }
+    fn identifier() -> str fails { klms.Failure } {
+        ask("KAIST ID or email: ")?
+    }
+    fn password() -> std.Redacted<str> fails { klms.Failure } {
+        std.Redacted.new(ask_hidden("KAIST password: ", "password from terminal")?)
+    }
+    fn code(channel: str) -> str fails { klms.Failure } {
+        ask_hidden("Six-digit code sent by $channel: ", "verification code")?
+    }
+    fn tell(line: str) { std.sys.Stdio.eprintln(line) }
+    fn note(line: str) { if !quiet { std.sys.Stdio.eprintln(line) } }
+}
+
+priv const LINE_LIMIT: u64 = 4096
+
+priv fn ask(question: str) -> str needs { std.sys.Stdio } fails { klms.Failure } {
+    let typed: Vec<u8> = []
+    try {
+        std.sys.Stdio.write_err_bytes(question)?
+        loop {
+            let one = std.bytes.Bytes.new()
+            if std.sys.Stdio.read_in_max(mut one, 1)? == 0 || one.byte(0) == '\n' { break }
+            typed.push(one.byte(0))
+            if typed.len() > LINE_LIMIT { break }
+        }
+    } catch { e => fail klms.config("cannot read login identifier: ${klms.live.disk.show(e)}") }
+    let line = klms.text.trim(std.text.from_utf8_lossy(typed))
+    if line == "" { fail klms.usage("login identifier cannot be empty") }
+    line
+}
+
+priv fn ask_hidden(question: str, what: str) -> str needs { std.sys.Stdio, std.sys.Tty } fails { klms.Failure } {
+    let typed = std.sys.Tty.prompt_no_echo(question, LINE_LIMIT) catch { e => fail klms.config("cannot read $what: ${klms.live.disk.show(e)}") }
+    std.text.from_utf8_lossy(typed)
+}
+
+priv fn wish_of(a: LoginArgs, defer_code: bool) -> klms.live.Wish {
+    let method: Option<klms.live.Method> = match a.method {
+        .Some(.Easy) => .Some(.Easy), .Some(.Password) => .Some(.Password), .None => .None,
+    }
+    let factor: Option<klms.live.Factor> = match a.second_factor {
+        .Some(.Email) => .Some(.Email), .Some(.Sms) => .Some(.Sms), .None => .None,
+    }
+    klms.live.Wish {
+        user: a.user.clone(),
+        method,
+        factor,
+        remember_password: a.remember_password,
+        insecure_storage: a.insecure_storage,
+        code: a.code.clone(),
+        defer_code,
+    }
+}
+
+priv fn login(desk: klms.live.Desk, a: LoginArgs, json: bool) -> klms.shell.Shown
+    needs { klms.live.Wire, klms.live.Prompt, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { klms.Failure } {
+    let done = klms.live.sign_in(desk, wish_of(a, json || !klms.live.Prompt.is_there()))?
+    let out = klms.shell.Shown.of("auth.login", done.data, "Signed in to KLMS with ${done.data.method} login.\nSession: ${done.data.session_path}")
+    out.warnings = done.warnings.clone()
+    out
+}
+
+priv fn logout(places: klms.live.Places) -> klms.shell.Shown needs { std.sys.Fs } {
+    let done = klms.live.sign_out(places)
+    let human = if done.warnings.len() > 0 { "Local logout cleanup was incomplete; see warnings." }
+        else if done.data.removed { "Removed local KLMS session: ${done.data.session_path}" }
+        else { "No local KLMS session was present at ${done.data.session_path}" }
+    let out = klms.shell.Shown.of("auth.logout", done.data, human)
+    out.warnings = done.warnings.clone()
+    out
+}
+
+priv fn forget(desk: klms.live.Desk) -> klms.shell.Shown needs { std.sys.Fs, std.sys.Process } {
+    let done = klms.live.forget(desk)
+    let human = if done.warnings.len() > 0 {
+        "Forget cleanup was incomplete; see warnings. The saved KLMS session is unchanged."
+    } else {
+        "Remembered login cleanup finished. The saved KLMS session is unchanged; `klms auth logout` removes it."
+    }
+    let out = klms.shell.Shown.of("auth.forget", done.data, human)
+    out.warnings = done.warnings.clone()
+    out
+}
+
+priv fn status(s: klms.live.Status) -> klms.shell.Shown {
+    let out = if s.configured {
+        "Owned session: ${s.path}\nSource: ${s.source}\nCookies: ${s.cookie_count}\nTrusted devices: ${s.device_count}"
+    } else {
+        "Owned session: not configured\nRun `klms auth login`.\nExpected path: ${s.path}"
+    }
+    if s.remembered is .Some(r) {
+        let factor = match r.second_factor { .Some(f) => ", $f code", .None => "" }
+        out.push("\nRemembered login: ${r.username} (${r.method}$factor)\nStored password: ${r.password_backend}")
+    } else if s.remembered_error is .Some(e) {
+        out.push("\nRemembered login: unreadable ($e)")
+    } else {
+        out.push("\nRemembered login: none")
+    }
+    klms.shell.Shown.of("auth.status", s, out)
+}
+
+@derive(std.Json)
+priv struct Checkup {
+    version: str
+    base_url: str
+    auth: klms.live.Status
+    session_status: str
+    session_error: Option<std.json.Value>
+    dashboard_url: Option<str>
+    check_may_have_extended_session: bool
+}
+
+/// Settings, the saved session, and whether KLMS still accepts it. `probe` is the dashboard's
+/// address, or why it could not be read.
+priv fn doctor(site: klms.Site, auth: klms.live.Status, probe: Result<str, klms.Failure>) -> klms.shell.Shown fails { klms.Failure } {
+    let signed_in = auth.configured && auth.cookie_count > 0
+    let c = Checkup {
+        version: klms.VERSION.clone(),
+        base_url: site.url.text.clone(),
+        auth: auth.clone(),
+        session_status: "valid",
+        session_error: .None,
+        dashboard_url: .None,
+        check_may_have_extended_session: signed_in,
+    }
+    match probe {
+        .Ok(url) => c.dashboard_url = .Some(url.clone()),
+        .Err(f) => {
+            c.session_status = if !signed_in { "not_configured" } else {
+                match f.code { .AuthRequired => "expired", .NetworkError => "unreachable", _ => "error" }
+            }
+            let error = std.json.Value.parse(klms.shell.failure_body(f)) catch { _ => .Null }
+            c.session_error = .Some(error)
+            fail f.clone().with_details(std.json.encode(c))
+        },
+    }
+    let owned = if c.auth.configured { c.auth.source.clone() } else { "missing" }
+    let out = klms.shell.Shown.of("doctor", c, "klms ${c.version}\nOrigin: ${c.base_url}\nOwned session: $owned\nSession: ${c.session_status}")
+    out.warnings.push("The dashboard request used to validate the session may refresh KLMS activity time.")
+    out
+}

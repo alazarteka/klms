@@ -1,0 +1,6 @@
+namespace klms.loopback
+
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    provide { http.LiteralLookup, http.TlsNone } { klms.app.start() }
+}
