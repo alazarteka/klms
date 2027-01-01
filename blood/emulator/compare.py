@@ -166,6 +166,9 @@ def run_step(binary, step, base_url, root):
     return done.returncode, done.stdout.decode(errors="replace"), done.stderr.decode(errors="replace")
 
 
+QUESTION = re.compile(rb"(KAIST ID or email|KAIST password|Six-digit code sent by [^\n:]+): \Z")
+
+
 def run_typed(command, lines, env, root):
     """Answers each question with the next line. What the terminal shows joins stderr, because a
     program may ask on either, and is compared as a set of phrases: the two arrive in any order.
@@ -177,7 +180,7 @@ def run_typed(command, lines, env, root):
         start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0),
     )
     os.close(slave)
-    out, screen, waiting = b"", b"", list(lines)
+    out, shown, waiting = b"", {master: b"", child.stderr.fileno(): b""}, list(lines)
     echoed = set()
     deadline = time.time() + STEP_TIMEOUT
     sources = {child.stdout.fileno(), child.stderr.fileno(), master}
@@ -197,11 +200,12 @@ def run_typed(command, lines, env, root):
                 elif source == child.stdout.fileno():
                     out += data
                 else:
-                    screen += data
-                    if data.endswith(b": ") and waiting:
+                    shown[source] += data
+                    question = QUESTION.search(shown[source])
+                    if question and waiting:
                         # A hidden question drops whatever was typed before echo went off.
                         time.sleep(0.2)
-                        if data.rstrip().endswith(b"KAIST ID or email:"):
+                        if question[1] == b"KAIST ID or email":
                             echoed.add(waiting[0])
                         os.write(master, waiting.pop(0).encode() + b"\n")
         code = child.wait()
@@ -209,7 +213,7 @@ def run_typed(command, lines, env, root):
         os.close(master)
         child.stdout.close()
         child.stderr.close()
-    phrases = re.split(r"(?<=: )|\r?\n", screen.decode(errors="replace"))
+    phrases = [p for text in shown.values() for p in re.split(r"(?<=: )|\r?\n", text.decode(errors="replace"))]
     phrases = sorted(p for p in phrases if p and p not in echoed)
     return code, out.decode(errors="replace"), "\n".join(phrases)
 
