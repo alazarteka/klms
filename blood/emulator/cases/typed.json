@@ -1,0 +1,16 @@
+[
+  {"name": "typed password and code", "session": false, "steps": [{"args": ["auth", "login", "--method", "password"], "typed": ["student", "correct horse", "123456"]}, {"args": ["auth", "status"]}]},
+  {"name": "typed password, sms code", "session": false, "steps": [{"args": ["auth", "login", "--method", "password", "--second-factor", "sms", "--user", "student"], "typed": ["correct horse", "123456"]}]},
+  {"name": "typed password is remembered, then used without a terminal", "session": false, "steps": [{"args": ["auth", "login", "--method", "password", "--remember-password", "--insecure-storage"], "typed": ["direct", "correct horse"]}, {"args": ["--json", "auth", "login"]}, {"args": ["--json", "auth", "status"]}, {"args": ["auth", "forget"]}]},
+  {"name": "typed password is remembered in json", "session": false, "steps": [{"args": ["--json", "auth", "login", "--method", "password", "--remember-password", "--insecure-storage", "--user", "direct"], "typed": ["correct horse"]}]},
+  {"name": "typed password with no keyring and no consent", "session": false, "steps": [{"args": ["auth", "login", "--method", "password", "--remember-password"], "typed": ["direct", "correct horse"]}]},
+  {"name": "typed wrong password", "session": false, "steps": [{"args": ["auth", "login", "--method", "password"], "typed": ["student", "wrong"]}, {"args": ["auth", "status"]}]},
+  {"name": "typed wrong code", "session": false, "steps": [{"args": ["auth", "login", "--method", "password"], "typed": ["student", "correct horse", "654321"]}]},
+  {"name": "typed malformed code", "session": false, "steps": [{"args": ["auth", "login", "--method", "password"], "typed": ["student", "correct horse", "12a"]}]},
+  {"name": "typed expired code", "session": false, "steps": [{"args": ["auth", "login", "--method", "password"], "typed": ["student", "correct horse", "000000"]}]},
+  {"name": "typed nothing for the id", "session": false, "steps": [{"args": ["auth", "login", "--method", "password"], "typed": [""]}]},
+  {"name": "typed nothing for the password", "session": false, "steps": [{"args": ["auth", "login", "--method", "password"], "typed": ["student", ""]}]},
+  {"name": "typed id for easy login", "session": false, "steps": [{"args": ["auth", "login"], "typed": ["easy"]}]},
+  {"name": "typed new device", "session": false, "steps": [{"args": ["auth", "login", "--method", "password"], "typed": ["device", "correct horse"]}, {"args": ["auth", "status"]}]},
+  {"name": "typed password switches the account and drops the old password", "session": false, "steps": [{"args": ["auth", "login", "--method", "password", "--remember-password", "--insecure-storage"], "typed": ["direct", "correct horse"]}, {"args": ["auth", "login", "--method", "password", "--user", "device"], "typed": ["correct horse"]}, {"args": ["--json", "auth", "status"]}]}
+]

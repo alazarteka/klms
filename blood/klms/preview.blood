@@ -27,7 +27,7 @@ pub fn preview(path: str, max_bytes: u64) -> Preview needs { Raw } fails { Failu
     } else if head.truncated {
         ("[JSON preview omitted because the bounded response is incomplete]", true)
     } else {
-        let json = std.json.Value.parse(text) catch { e => fail shape("invalid JSON response: ${std.text.show(e)}") }
+        let json = std.json.Value.parse(text) catch { e => fail shape("invalid JSON response: ${e.format()}") }
         let plain = json.encode()
         let shown = ""
         push_redacted(mut shown, json)
@@ -83,7 +83,7 @@ priv fn redact_key(s: str, key: str) -> str {
     let out = ""
     let done: u64 = 0
     loop {
-        let found = std.text.find_from(lower, key, done) catch { _ => break }
+        let found = std.text.find_from(lower, key, done) catch { std.NotFound { .. } => break }
         let after = found + key.len()
         let at = after
         while at < s.len() && (is_space(s.byte(at)) && s.byte(at) != 12 || s.byte(at) == '"' || s.byte(at) == '\'') { at += 1 }

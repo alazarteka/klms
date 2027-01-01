@@ -9,7 +9,8 @@ A case (cases/*.json holds a list of them):
   control   emulator paths fetched before the first step, e.g. "/__sso/omit-key"
   base_url  replaces the --base-url value; "{origin}" is the emulator
   steps     [{"args": [...], "stdin": "...", "tty": true}]; "{out}" in args is a fresh
-            directory, "tty" makes stdin a terminal nothing is typed into
+            directory, "tty" makes stdin a terminal nothing is typed into, and "typed"
+            lists what is typed there, each line once the program asks for it
 
 Both binaries run one after the other with the same emulator port and the same
 directory paths, so neither needs normalizing.
@@ -17,16 +18,19 @@ directory paths, so neither needs normalizing.
 
 import argparse
 import datetime
+import fcntl
 import hashlib
 import itertools
 import json
 import os
 import re
+import select
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -148,6 +152,8 @@ def run_step(binary, step, base_url, root):
     args = [a.replace("{out}", str(root / "out")) for a in step["args"]]
     command = [binary, "--base-url", base_url, *args]
     options = dict(env=env, cwd=root, capture_output=True, timeout=STEP_TIMEOUT, start_new_session=True)
+    if "typed" in step:
+        return run_typed(command, step["typed"], env, root)
     if step.get("tty"):
         master, slave = os.openpty()
         try:
@@ -158,6 +164,48 @@ def run_step(binary, step, base_url, root):
     else:
         done = subprocess.run(command, input=step.get("stdin", "").encode(), **options)
     return done.returncode, done.stdout.decode(errors="replace"), done.stderr.decode(errors="replace")
+
+
+def run_typed(command, lines, env, root):
+    """Answers each question with the next line. What the terminal shows joins stderr, because a
+    program may ask on either, and is compared as a set of phrases: the two arrive in any order."""
+    master, slave = os.openpty()
+    child = subprocess.Popen(
+        command, env=env, cwd=root, stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0),
+    )
+    os.close(slave)
+    out, screen, waiting = b"", b"", list(lines)
+    deadline = time.time() + STEP_TIMEOUT
+    sources = {child.stdout.fileno(), child.stderr.fileno(), master}
+    try:
+        while sources:
+            ready, _, _ = select.select(sources, [], [], max(0, deadline - time.time()))
+            if not ready:
+                child.kill()
+                raise subprocess.TimeoutExpired(command, STEP_TIMEOUT)
+            for source in ready:
+                try:
+                    data = os.read(source, 65536)
+                except OSError:  # the terminal's other side is gone
+                    data = b""
+                if not data:
+                    sources.discard(source)
+                elif source == child.stdout.fileno():
+                    out += data
+                else:
+                    screen += data
+                    if data.endswith(b": ") and waiting:
+                        # A hidden question drops whatever was typed before echo went off.
+                        time.sleep(0.2)
+                        os.write(master, waiting.pop(0).encode() + b"\n")
+        code = child.wait()
+    finally:
+        os.close(master)
+        child.stdout.close()
+        child.stderr.close()
+    phrases = sorted(filter(None, re.split(r"(?<=: )|\r?\n", screen.decode(errors="replace"))))
+    return code, out.decode(errors="replace"), "\n".join(phrases)
 
 
 def sqlite_dump(path):

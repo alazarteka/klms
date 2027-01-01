@@ -76,7 +76,7 @@ pub enum AuthVerb {
     Extend
 }
 
-@derive(cli.Command)
+@derive(cli.Command, Copy)
 pub struct ScopeArgs {
     @cli.Command(help: "Include all enrolled courses, including past semesters; never changes the dashboard.", conflicts: "year semester")
     all: bool
@@ -134,7 +134,7 @@ pub enum WorkVerb {
     }
 }
 
-@derive(cli.Command)
+@derive(cli.Command, Copy)
 pub enum CalendarVerb {
     /// List upcoming scheduled calendar events (omits unscheduled notices and unread posts).
     List(klms.shell.ListArgs)

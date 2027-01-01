@@ -202,7 +202,7 @@ pub fn without_markup(move text: str) -> str {
     for tag in ["form", "script"] {
         loop {
             let lower = klms.text.lower(text)
-            let start = lower.find("<$tag") catch { _ => break }
+            let start = lower.find("<$tag") catch { std.NotFound { .. } => break }
             let closing = "</$tag>"
             let end: u64 = match try std.text.find_from(lower, closing, start) {
                 .Ok(at) => at + closing.len(),

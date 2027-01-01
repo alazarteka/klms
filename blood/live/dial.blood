@@ -23,12 +23,18 @@ priv fn left(req: http.ClientRequest, deadline: u64) -> u64 needs { std.sys.Cloc
 priv fn connect_proxy(proxy: Proxy, req: http.ClientRequest, deadline: u64) -> std.os.Fd from {}
     needs { std.sys.Net, std.sys.Clock, http.HostLookup } fails { http.ClientError } {
     let addresses = http.HostLookup.resolve(proxy.host) catch { _ => fail refused(req, "cannot resolve proxy ${proxy.host}") }
+    let last = "it has no usable address"
     for a in addresses {
-        let to = std.sys.SocketAddr.parse_ip(a, proxy.port) catch { _ => continue }
+        let to = std.sys.SocketAddr.parse_ip(a, proxy.port) catch { std.Malformed { .. } => continue }
         let ms = left(req, deadline)?
-        return std.sys.Net.connect(to, .Some(std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: (ms % 1000 * 1_000_000).to_i64() })) catch { _ => continue }
+        return std.sys.Net.connect(to, .Some(std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: (ms % 1000 * 1_000_000).to_i64() })) catch {
+            e => {
+                last = klms.live.disk.show(e)
+                continue
+            },
+        }
     }
-    fail refused(req, "cannot connect to proxy ${proxy.host}:${proxy.port}")
+    fail refused(req, "cannot connect to proxy ${proxy.host}:${proxy.port}: $last")
 }
 
 /// Waits until `fd` has something to read.

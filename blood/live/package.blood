@@ -1,6 +1,7 @@
 Package {
     name: "klms.live"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Env]
     deps: [
         Dep { name: "klms", source: .Workspace, caps: [] }
         Dep { name: "seed", source: .Workspace, caps: [] }

@@ -162,7 +162,7 @@ priv fn Door.call(d: Door, key: str, call: Call) -> std.json.Value needs { Wire,
 
 /// The one result inside a data call's answer.
 pub fn answer_of(body: str) -> std.json.Value fails { klms.Failure } {
-    let json = std.json.Value.parse(body) catch { e => fail klms.shape("invalid KLMS AJAX response: ${std.text.show(e)}") }
+    let json = std.json.Value.parse(body) catch { e => fail klms.shape("invalid KLMS AJAX response: ${e.format()}") }
     let first = json.at_view(0) ?? fail klms.shape("KLMS AJAX response was not a non-empty array")
     let failed = match first.get_view("error") { .Some(flag) => flag.as_bool() ?? false, .None => false }
     if failed {

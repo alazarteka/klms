@@ -1,0 +1,61 @@
+namespace klms.agenda
+
+/// A KLMS with two courses and one calendar page.
+priv layer klms.Listing.Calendar(events: str, at_site: klms.Site): klms.Listing {
+    fn list(at: klms.Index) -> klms.Document fails { klms.Failure } {
+        let body = match at {
+            .Calendar => "<main class='calendarwrapper'>$events</main>",
+            .Dashboard => "<div class='block_course_list'><a href='/course/view.php?id=1'>Compilers</a><a href='/course/view.php?id=2'>Databases</a></div>",
+            _ => fail klms.Failure.new(.InternalError, "the agenda asked for more than it needs"),
+        }
+        klms.Document { url: std.url.parse("https://klms.kaist.ac.kr/calendar/view.php?view=upcoming") ?? fail klms.usage("bad URL"), body }
+    }
+    fn enrolled() -> Vec<klms.Course> fails { klms.Failure } { [] }
+    fn site() -> klms.Site { at_site.clone() }
+}
+
+/// One event card, `hours` after 1970-01-01 09:00 in Seoul.
+priv fn card(id: u64, kind: str, course: u64, hours: u64) -> str {
+    "<div class='event' data-event-id='$id'><h3 class='name'>Item $id</h3><div class='description'><div class='row'><a href='/calendar/view.php?view=day&amp;time=${hours * 3600}'>x</a>, 09:00</div><div class='row'><a href='/course/view.php?id=$course'>Course $course</a></div></div><div class='card-footer'><a href='/mod/$kind/view.php?id=$id'>Go</a></div></div>"
+}
+
+priv fn titles(a: Agenda) -> str { std.text.join([e.title.clone() for e in a.events], ",") }
+
+test "the agenda keeps to its days and comes in order of time" {
+    let page = "${card(3, "quiz", 2, 48)}${card(1, "assign", 1, 0)}${card(2, "assign", 2, 24)}"
+    provide { klms.Listing.Calendar(page, klms.Site.parse("https://klms.kaist.ac.kr")?), std.sys.Clock.Fixed } {
+        assert titles(agenda(.None, [], 0)?) == "Item 1"
+        assert titles(agenda(.None, [], 1)?) == "Item 1,Item 2"
+        let all = agenda(.None, [], 7)?
+        assert titles(all) == "Item 1,Item 2,Item 3"
+        assert all.from == "1970-01-01"
+        assert all.through == "1970-01-08"
+        assert all.present == ["assign", "quiz"]
+    }
+}
+
+test "a course and kinds narrow the agenda, and a kind that matches nothing is named" {
+    let page = "${card(1, "assign", 1, 0)}${card(2, "assign", 2, 24)}${card(3, "quiz", 2, 48)}"
+    provide { klms.Listing.Calendar(page, klms.Site.parse("https://klms.kaist.ac.kr")?), std.sys.Clock.Fixed } {
+        assert titles(agenda(.Some("course:2"), [], 7)?) == "Item 2,Item 3"
+        let quizzes = agenda(.Some("2"), ["quiz", "vod"], 7)?
+        assert titles(quizzes) == "Item 3"
+        assert quizzes.unmatched == ["vod"]
+    }
+}
+
+test "a calendar page that cannot be read completely gives no agenda" {
+    let unclear = "<div class='event' data-event-id='9'><h3 class='name'>No link</h3></div>"
+    provide { klms.Listing.Calendar("${card(1, "assign", 1, 0)}$unclear", klms.Site.parse("https://klms.kaist.ac.kr")?), std.sys.Clock.Fixed } {
+        match try agenda(.None, [], 7) {
+            .Ok(_) => assert false,
+            .Err(f) => assert f.code is .UpstreamShapeChanged,
+        }
+    }
+}
+
+test "kinds are split at commas, lower-cased and checked" {
+    assert (cli.Value.read<Kinds>(["Assign, quiz", "vod"]) ?? Kinds { names: [] }).names == ["assign", "quiz", "vod"]
+    let bad = try cli.Value.read<Kinds>(["no-such kind"])
+    assert bad is .Err(_)
+}

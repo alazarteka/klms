@@ -13,7 +13,7 @@ pub struct Proxies {
 pub struct Proxy {
     pub host: str
     pub port: u16
-    /// `user:password` from the proxy address, still to be encoded.
+    /// `user:password` from the proxy address.
     pub login: Option<str>
 }
 
@@ -50,11 +50,13 @@ priv fn bypassed(bypass: str, host: str) -> bool {
 
 priv fn Proxy.parse(s: str) -> Option<Proxy> {
     let full = if s.contains("://") { s.clone() } else { "http://$s" }
-    let url = std.url.parse(full) catch { _ => return .None }
+    let url = std.url.parse(full) catch { std.Malformed { .. } => return .None }
     if url.scheme != "http" { return .None }
-    let login: Option<str> = match klms.text.rcut(klms.text.after(full, "://")?, "@") {
-        .Some((login, _)) => .Some(login),
-        .None => .None,
+    let login: Option<str> = .None
+    if url.userinfo != "" {
+        let decoded = ""
+        std.url.decode_segment(url.userinfo, mut decoded) catch { std.Malformed { .. } => return .None }
+        login = .Some(decoded)
     }
     .Some(Proxy { host: url.host, port: url.port ?? 80, login })
 }

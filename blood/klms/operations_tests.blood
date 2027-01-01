@@ -1,0 +1,81 @@
+namespace klms
+
+/// A KLMS of prepared pages, by what was asked.
+priv layer Listing.Prepared(courses: str, at_site: Site): Listing {
+    fn list(at: Index) -> Document fails { Failure } {
+        let body = match at {
+            .Dashboard => "<div class='block_course_list'>$courses</div>",
+            _ => "",
+        }
+        Document { url: std.url.parse("https://klms.kaist.ac.kr/my/") ?? fail usage("bad URL"), body }
+    }
+    fn enrolled() -> Vec<Course> fails { Failure } { [course("7", .Some("2026-1")), course("8", .None), course("9", .Some("2025-3"))] }
+    fn site() -> Site { at_site.clone() }
+}
+
+priv fn course(id: str, term: Option<str>) -> Course {
+    Course { id: id.clone(), reference: "course:$id", title: "Course $id", code: .None, term: term.clone(), url: "https://klms.kaist.ac.kr/course/view.php?id=$id" }
+}
+
+priv const TWO: str = "<a href='/course/view.php?id=1'>Compilers</a><a href='/course/view.php?id=2'>Advanced Compilers</a>"
+
+test "a course query prefers the exact title and never guesses between two" {
+    provide { Listing.Prepared(TWO, Site.parse("https://klms.kaist.ac.kr")?) } {
+        assert find_course("compilers")?.id == "1"
+        assert find_course("advanced")?.id == "2"
+        assert find_course("course:44")?.title == "Course 44"
+        match try find_course("compiler") { .Err(f) => assert f.code is .Usage, .Ok(_) => assert false }
+        match try find_course("physics") { .Err(f) => assert f.code is .NotFound, .Ok(_) => assert false }
+    }
+}
+
+test "a term lists only its courses and says how many have none" {
+    provide { Listing.Prepared("", Site.parse("https://klms.kaist.ac.kr")?) } {
+        let rows = courses(.Term { name: "2026-1" })?
+        assert rows.items.len() == 1
+        assert rows.items[0].id == "7"
+        assert rows.warnings.len() == 1
+        assert courses(.Ever)?.items.len() == 3
+    }
+}
+
+priv layer Raw.Fixed(kind: str, body: str, truncated: bool): Raw {
+    fn read(path: str, max_bytes: u64) -> Head fails { Failure } {
+        Head { url: std.url.parse("https://klms.kaist.ac.kr/x?sesskey=abc") ?? fail usage("bad URL"), content_type: .Some(kind.clone()), bytes: std.bytes.of_str(body), truncated }
+    }
+}
+
+test "a preview blanks secrets in JSON and HTML, and its own address" {
+    provide { Raw.Fixed("application/json", "{\"token\":\"t1\",\"a\":[\"u?sesskey=zz&b=1\",2]}", false) } {
+        let p = preview("/my/", 100)?
+        assert p.body == "{\"token\":\"[REDACTED]\",\"a\":[\"u?sesskey=[REDACTED]&b=1\",2]}"
+        assert p.redacted
+        assert !p.url.contains("abc")
+    }
+    provide { Raw.Fixed("text/html", "<p>sesskey: 'q1' and Token = q2</p><script>var k='q3'</script>", false) } {
+        let p = preview("/my/", 100)?
+        for secret in ["q1", "q2", "q3"] { assert !p.body.contains(secret) }
+    }
+}
+
+test "a preview never shows part of a JSON answer, nor other kinds of file" {
+    provide { Raw.Fixed("application/json", "{\"token\":\"t", true) } { assert !preview("/my/", 5)?.body.contains("token") }
+    provide { Raw.Fixed("application/pdf", "%PDF", false) } {
+        match try preview("/my/", 5) { .Err(f) => assert f.code is .ContentUnavailable, .Ok(_) => assert false }
+    }
+}
+
+test "addresses that could change something are refused before they are asked for" {
+    provide { Raw.Fixed("text/html", "", false) } {
+        for path in ["/login/logout.php", "/mod/assign/view.php?id=1&action=submit", "/my/?sesskey=1", "https://evil.example/"] {
+            match try preview(path, 5) { .Err(f) => assert f.code is .Usage, .Ok(_) => assert false }
+        }
+    }
+}
+
+test "the session key is found in scripts or a form, and its absence is an error" {
+    assert klms.page.session_key("M.cfg = {\"sesskey\":\"Ab1\"}")? == "Ab1"
+    assert klms.page.session_key("<a href='/x?sesskey=Zz9&a=1'>")? == "Zz9"
+    assert klms.page.session_key("<form><input name='sesskey' value='k2'></form>")? == "k2"
+    match try klms.page.session_key("<p>nothing</p>") { .Err(f) => assert f.code is .UpstreamShapeChanged, .Ok(_) => assert false }
+}

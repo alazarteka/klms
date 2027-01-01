@@ -83,7 +83,7 @@ pub fn Jar.take(mut jar: Jar, url: std.url.Url, header: str) fails { klms.Failur
         } else if key == "secure" {
             secure = true
         } else if key == "max-age" {
-            let age = std.num.parse_i64(setting) catch { _ => 1 }
+            let age = std.num.parse_i64(setting) catch { std.Malformed { .. } => 1, std.Overflow { .. } => 1 }
             if age <= 0 { remove = true }
         }
     }
@@ -98,7 +98,7 @@ pub fn Jar.is_sound(jar: Jar) -> bool {
     for c in jar.cookies {
         let odd = c.domain == "" || c.domain.contains(";") || klms.text.squash(c.domain) != c.domain || c.domain.contains(" ")
         if !valid_cookie(c.name, c.value) || odd || !c.path.starts_with("/") { return false }
-        let _ = std.url.parse(c.source_origin) catch { _ => return false }
+        let _ = std.url.parse(c.source_origin) catch { std.Malformed { .. } => return false }
     }
     jar.devices.all({ d => valid_cookie("device", d) })
 }

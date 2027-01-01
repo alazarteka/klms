@@ -1,0 +1,61 @@
+namespace klms.live
+
+priv fn pick(https: str, bypass: str, url: str) -> Option<Proxy> fails { std.Malformed } {
+    let p = Proxies { https: if https == "" { .None } else { .Some(https.clone()) }, bypass: .Some(bypass.clone()) }
+    p.pick(std.url.parse(url)?)?
+}
+
+test "a proxy applies to https addresses that are neither loopback nor listed" {
+    let klms_at = "https://klms.kaist.ac.kr/my/"
+    assert pick("", "", klms_at)? == Option.None
+    assert pick("http://proxy:3128", "", klms_at)? == Option.Some(Proxy { host: "proxy", port: 3128, login: .None })
+    assert pick("proxy:8080", "", klms_at)? == Option.Some(Proxy { host: "proxy", port: 8080, login: .None })
+    assert pick("http://me:p%40w@proxy:1/", "", klms_at)? == Option.Some(Proxy { host: "proxy", port: 1, login: .Some("me:p@w") })
+    for off in ["*", "kaist.ac.kr", ".kaist.ac.kr", "other, klms.kaist.ac.kr"] { assert pick("http://proxy:1", off, klms_at)? == Option.None }
+    assert pick("http://proxy:1", "aist.ac.kr", klms_at)? is .Some(_)
+    assert pick("http://proxy:1", "", "http://127.0.0.1:80/")? == Option.None
+}
+
+test "an unusable proxy setting is refused, not skipped" {
+    for bad in ["https://proxy:443", "socks5://proxy:1", "http://"] {
+        let got = try pick(bad, "", "https://klms.kaist.ac.kr/")
+        assert got is .Err(_)
+    }
+}
+
+priv fn jar_after(url: str, cookies: [str]) -> Jar fails { klms.Failure, std.Malformed } {
+    let jar = Jar.new()
+    for c in cookies { jar.take(std.url.parse(url)?, c)? }
+    jar
+}
+
+test "cookies go only where their domain, path and scheme allow" {
+    let jar = jar_after("https://sso.kaist.ac.kr/auth/login", ["a=1; Path=/", "b=2; Path=/auth; Secure", "c=3; Domain=.kaist.ac.kr; Path=/", "d=4"])?
+    assert jar.header(std.url.parse("https://sso.kaist.ac.kr/auth/x")?) == Option.Some("a=1; b=2; c=3; d=4")
+    assert jar.header(std.url.parse("https://sso.kaist.ac.kr/authx")?) == Option.Some("a=1; c=3")
+    assert jar.header(std.url.parse("http://sso.kaist.ac.kr/auth/x")?) == Option.Some("a=1; c=3; d=4")
+    assert jar.header(std.url.parse("https://klms.kaist.ac.kr/")?) == Option.Some("c=3")
+    assert jar.header(std.url.parse("https://evilkaist.ac.kr/")?) == Option.None
+}
+
+test "a cookie is replaced, expired, and refused when unsafe" {
+    let at = "https://sso.kaist.ac.kr/"
+    assert jar_after(at, ["a=1", "a=2"])?.cookies.len() == 1
+    assert jar_after(at, ["a=1", "a=; Path=/"])?.cookies.len() == 0
+    assert jar_after(at, ["a=1", "a=2; Max-Age=0"])?.cookies.len() == 0
+    assert jar_after(at, ["a=1", "a=2; Max-Age=99999999999999999999"])?.cookies.len() == 1
+    for bad in ["a=x\u{1}y", "a b=1", "a=1; Domain=evil.example"] {
+        let got: Option<Jar> = try jar_after(at, [bad.clone()])
+        assert got is .None
+    }
+}
+
+test "only cookies KLMS set itself are saved" {
+    let site = std.url.parse("https://klms.kaist.ac.kr/")?
+    let jar = jar_after("https://sso.kaist.ac.kr/", ["sso=1; Domain=kaist.ac.kr; Path=/"])?
+    jar.take(site, "MoodleSession=m; Path=/; Secure")?
+    jar.take(site, "deep=1; Path=/mod")?
+    let kept = jar.of_site(site)
+    assert kept.len() == 1
+    assert kept[0].name == "MoodleSession"
+}

@@ -37,7 +37,7 @@ impl cli.Value for Query {
     fn choices() -> Vec<str> { [] }
 }
 
-@derive(cli.Command)
+@derive(cli.Command, Copy)
 pub struct ListArgs {
     @cli.Command(value_name: "N", default: "100", help: "Maximum rows (1-1000; default 100). meta.complete=false means rows were cut by --limit or KLMS returned an incomplete list.")
     pub limit: Limit

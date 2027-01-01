@@ -200,7 +200,7 @@ pub fn activities(page: klms.Document) -> Vec<klms.Activity> fails { klms.Failur
     for row in out {
         if row.id is .Some(id) { known.insert(id.clone()) }
         let .Some(text) = row.url.clone() else { continue }
-        let url = std.url.parse(text) catch { _ => continue }
+        let url = std.url.parse(text) catch { std.Malformed { .. } => continue }
         if klms.page.is_module_view(url) {
             if klms.link.id(url, ["id"]) is .Some(id) { known.insert(id) }
         }

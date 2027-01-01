@@ -1,0 +1,11 @@
+/// The only place extensions are called from. Each function here holds exactly what its extension
+/// may use, so an extension that starts asking for more stops this package from compiling.
+namespace klms.app
+
+priv fn today(a: klms.agenda.TodayArgs) -> klms.shell.Shown needs { klms.Listing, std.sys.Clock } fails { klms.Failure } {
+    klms.agenda.today(a)?
+}
+
+priv fn upcoming(a: klms.agenda.UpcomingArgs) -> klms.shell.Shown needs { klms.Listing, std.sys.Clock } fails { klms.Failure } {
+    klms.agenda.upcoming(a)?
+}

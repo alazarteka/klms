@@ -90,7 +90,7 @@ priv fn event_link(dom: klms.Dom, event: u64, base: std.url.Url) -> Option<Event
         if !klms.page.is_module_view(url) && url.path != "/calendar/event.php" { continue }
         let id = klms.link.id(url, ["id"]) ?? { continue }
         // An action only identifies the activity; the rest of its address is dropped.
-        let plain = std.url.parse(klms.link.with_query(url, "id=$id")) catch { _ => continue }
+        let plain = std.url.parse(klms.link.with_query(url, "id=$id")) catch { std.Malformed { .. } => continue }
         if found is .Some(first) {
             if first.url.text != plain.text { return .None }
         } else {

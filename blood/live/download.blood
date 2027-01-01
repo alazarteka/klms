@@ -8,7 +8,7 @@ priv const STALE_SECONDS: i64 = 172_800
 
 /// What `source` names: a file address, or a file's reference.
 priv fn file_path(source: str, site: klms.Site) -> str fails { klms.Failure } {
-    let url: Option<std.url.Url> = try { .Some(std.url.resolve(site.url.text, source)?) } catch { _ => .None }
+    let url: Option<std.url.Url> = try { .Some(std.url.resolve(site.url.text, source)?) } catch { std.Malformed { .. } => .None }
     if url is .Some(u) && klms.is_pluginfile(u) {
         klms.check_read(u) catch { f => fail klms.usage(f.message) }
         check_operand(site, source)?
@@ -34,12 +34,12 @@ priv fn is_temp(name: str) -> bool {
 /// Removes what a killed download left behind long ago.
 priv fn sweep_stale(dir: str) needs { std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.wall().ns
-    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
     for entry in entries {
         if !is_temp(entry.name) { continue }
         let path = "$dir/${entry.name}"
-        let st = std.sys.Fs.lstat(path) catch { _ => continue }
-        if st.kind is .File && (now - st.modified.ns) / 1_000_000_000 > STALE_SECONDS { let _ = try std.sys.Fs.remove(path) }
+        let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+        if st.kind is .File && (now - st.modified.ns) / 1_000_000_000 > STALE_SECONDS { let _ = klms.live.disk.drop_unfinished(path) }
     }
 }
 
@@ -75,6 +75,7 @@ priv fn Door.receive(d: Door, path: str, file: std.os.Fd) -> Received needs { Wi
 }
 
 /// How a finished download got its name.
+@derive(Copy)
 priv enum Placed { Linked, Copied, Taken }
 
 /// Gives the finished file its name without ever replacing another. Some filesystems cannot link;
@@ -91,7 +92,7 @@ priv fn place(temp: str, out: str) -> Placed needs { std.sys.Fs } fails { std.sy
     let wrote = try write_through(copy, bytes)
     std.sys.Fs.close_quiet(move copy)
     if wrote is .Err(e) {
-        let _ = try std.sys.Fs.remove(out)
+        let _ = klms.live.disk.drop_unfinished(out)
         fail e
     }
     .Copied
@@ -118,12 +119,12 @@ pub fn Door.save(d: Door, source: str, out: str) -> klms.Done<klms.Saved> needs 
     let received = match got {
         .Ok(r) => r,
         .Err(f) => {
-            let _ = try std.sys.Fs.remove(temp)
+            let _ = klms.live.disk.drop_unfinished(temp)
             fail f
         },
     }
     if synced is .Err(e) {
-        let _ = try std.sys.Fs.remove(temp)
+        let _ = klms.live.disk.drop_unfinished(temp)
         fail klms.config("failed to write download: ${klms.live.disk.show(e)}")
     }
     let placed = try place(temp, out)

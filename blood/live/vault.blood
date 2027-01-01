@@ -39,7 +39,7 @@ pub fn Vaults.here(places: Places) -> Vaults needs { std.sys.Env } {
 }
 
 priv fn is_program(path: str) -> bool needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) catch { _ => return false }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
     st.kind is .File && st.mode & 0o111 != 0
 }
 
@@ -111,9 +111,10 @@ priv fn run(program: str, args: [str], input: Option<str>) -> Finished needs { s
     try {
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
         // A helper that exits early closes the pipe; its status reports why.
-        if input is .Some(text) { let _ = try std.sys.IoChild.write_all(mut child, text) }
+        let fed: Result<(), std.sys.IoError> = match input { .Some(text) => try std.sys.IoChild.write_all(mut child, text), .None => .Ok(()) }
         std.sys.IoChild.close_stdin(mut child)
         let out = std.sys.IoChild.close(move child)?
+        if fed is .Err(e) && !(e.kind is .BrokenPipe) { fail e }
         if out.timed_out { fail std.sys.io(.TimedOut, program) }
         Finished { code: match out.status { .Code { code } => code.to_i32(), _ => -1 }, out: out.stdout.clone(), err: klms.text.trim(out.stderr) }
     } catch {
@@ -170,7 +171,7 @@ priv struct CredentialFile {
 priv fn read_credentials(path: str) -> CredentialFile needs { std.sys.Fs } fails { klms.Failure } {
     let .Some(text) = klms.live.disk.read_text(path, "credentials file")? else { return CredentialFile {} }
     std.json.decode<CredentialFile>(text) catch {
-        e => fail klms.config("invalid credentials file $path: ${std.text.show(e)}").with_hint("Run `klms auth forget` to remove it."),
+        e => fail klms.config("invalid credentials file $path: ${e.format()}").with_hint("Run `klms auth forget` to remove it."),
     }
 }
 
@@ -186,7 +187,7 @@ priv fn write_credentials(path: str, file: CredentialFile) needs { std.sys.Fs } 
 
 /// Whether the vault can be asked anything at all.
 priv fn Vault.answers(v: Vault) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let _ = v.lookup(PROBE) catch { _ => return false }
+    let _ = v.lookup(PROBE) catch { klms.Failure { .. } => return false }
     true
 }
 
@@ -208,7 +209,7 @@ pub fn Vault.lookup(v: Vault, account: str) -> Option<std.Redacted<str>> needs {
         },
         .Plain { path } => {
             let file = read_credentials(path)?
-            try { .Some(std.Redacted.new(file.passwords.get(account)?.clone())) } catch { _ => .None }
+            try { .Some(std.Redacted.new(file.passwords.get(account)?.clone())) } catch { std.NotFound { .. } => .None }
         },
     }
 }

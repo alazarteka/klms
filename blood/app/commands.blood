@@ -221,14 +221,14 @@ pub fn answer(v: Verb) -> klms.shell.Shown
     needs { klms.Listing, klms.Opening, klms.Session, klms.Files, klms.Raw, std.sys.Clock } fails { klms.Failure } {
     match v {
         .Dashboard(a) => dashboard(a.limit.rows)?,
-        .Courses(v) => courses(v)?,
+        .Courses(sub) => courses(sub)?,
         .Activities(.List { of, week, kind, list }) => activities(of.course, week, kind, list.limit.rows)?,
-        .Assignments(v) => assignments(v)?,
-        .Quizzes(v) => quizzes(v)?,
+        .Assignments(sub) => assignments(sub)?,
+        .Quizzes(sub) => quizzes(sub)?,
         .Calendar(.List(a)) => calendar(a.limit.rows)?,
-        .Boards(v) => boards(v)?,
-        .Notices(v) => notices(v)?,
-        .Files(v) => files(v)?,
+        .Boards(sub) => boards(sub)?,
+        .Notices(sub) => notices(sub)?,
+        .Files(sub) => files(sub)?,
         .Grades(.Show(a)) => {
             let c = klms.find_course(a.course)?
             report("grades.show", c, klms.grades(c)?)
@@ -238,9 +238,9 @@ pub fn answer(v: Verb) -> klms.shell.Shown
             report("attendance.show", c, klms.attendance(c)?)
         },
         .Request(.Get { path, max_bytes }) => preview(path, max_bytes.count)?,
-        .Auth(v) => session_time(v is .Extend)?,
-        .Today(a) => klms.agenda.today(a)?,
-        .Upcoming(a) => klms.agenda.upcoming(a)?,
+        .Auth(sub) => session_time(sub is .Extend)?,
+        .Today(a) => today(a)?,
+        .Upcoming(a) => upcoming(a)?,
         .Doctor => fail klms.Failure.new(.InternalError, "doctor runs before sign-in is checked"),
     }
 }

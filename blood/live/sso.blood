@@ -297,7 +297,7 @@ pub fn Talk.finish_code(mut t: Talk, answer: std.json.Value) needs { Wire, std.s
 
 /// The Easy Login number to compare with the phone.
 pub fn easy_number(page: str) -> Option<str> {
-    let root = klms.Dom.read(page) catch { _ => return .None }
+    let root = klms.Dom.read(page) catch { klms.Failure { .. } => return .None }
     for e in root.all(0, ".auth_number .sr-only") {
         if short_number(root.raw_text(e)) is .Some(n) { return .Some(n) }
     }

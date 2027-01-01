@@ -1,0 +1,40 @@
+namespace klms.shell
+
+priv fn words(n: u64) -> klms.Rows<str> { klms.Rows.all(["w$i" for i in 0..n]) }
+
+priv fn draw(rows: [str], total: u64) -> str { table(rows, total, "Words", "WORD", { w => w.clone() }) }
+
+test "a list says what was cut and what KLMS itself left out" {
+    let cut = Shown.list("words.list", words(3), 2, { rows, total => draw(rows, total) })
+    assert cut.human == "Words — showing 2 of 3\nWORD\nw0\nw1"
+    let meta = cut.meta ?? Meta { returned: 9, limit: 9, complete: true, total: .None, next_cursor: .None, fresh_through: .None, source_complete: .None }
+    assert !meta.complete
+    assert meta.total == Option.Some(3u64)
+    let partial = words(1)
+    partial.complete = false
+    let half = Shown.list("words.list", partial, 5, { rows, total => draw(rows, total) })
+    assert half.json().ends_with("\"meta\":{\"returned\":1,\"limit\":5,\"complete\":false,\"total\":null,\"next_cursor\":null,\"fresh_through\":null,\"source_complete\":false}}")
+    assert draw([], 0) == "No words found."
+}
+
+test "success and failure keep their JSON form" {
+    let s = Shown.of("version", "0.1.0", "ignored")
+    assert s.json() == "{\"schema_version\":\"5\",\"ok\":true,\"command\":\"version\",\"data\":\"0.1.0\",\"warnings\":[],\"meta\":null}"
+    let f = klms.Failure.new(.NetworkError, "no \"net\"").with_details("{\"a\":1}")
+    assert failure_json(f) == "{\"schema_version\":\"5\",\"ok\":false,\"error\":{\"code\":\"NETWORK_ERROR\",\"message\":\"no \\\"net\\\"\",\"hint\":null,\"retryable\":true,\"details\":{\"a\":1}}}"
+    assert failure_json(klms.usage("x")).contains("\"retryable\":false}")
+}
+
+test "text from KLMS cannot drive the terminal" {
+    assert printable("a\u{1b}[2Jb\tc\nd\u{7f}\u{9b}") == "a[2Jb\tc\nd"
+    assert printable("txt\u{202e}exe\u{2066}\u{200f}한") == "txtexe한"
+}
+
+test "numbers are bounded and courses are never blank" {
+    for bad in ["0", "1001", "x", "-1", ""] {
+        let got = try cli.Value.read<Limit>([bad.clone()])
+        assert got is .Err(_)
+    }
+    let blank = try cli.Value.read<Query>(["  "])
+    assert blank is .Err(_)
+}

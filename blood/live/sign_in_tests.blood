@@ -1,0 +1,232 @@
+namespace klms.live
+
+/// A server that gives prepared answers in order and remembers what it was asked.
+priv service Script {
+    fn expect(path: str, status: u16, headers: Vec<(str, str)>, body: str)
+    fn asked() -> Vec<str>
+    fn take(req: http.ClientRequest) -> Answer fails { http.ClientError }
+    fn rest() -> Option<Vec<u8>>
+}
+
+priv struct Line {
+    path: str
+    status: u16
+    headers: Vec<(str, str)>
+    body: str
+}
+
+priv struct Tape {
+    lines: Vec<Line>
+    asked: Vec<str>
+    body: Option<Vec<u8>>
+}
+
+priv layer Script.Memory: Script {
+    let tape: std.sync.Mutex<Tape> = std.sync.Mutex.new(Tape { lines: [], asked: [], body: .None })
+    fn expect(path: str, status: u16, headers: Vec<(str, str)>, body: str) {
+        std.sync.Mutex.with(tape, |mut t: Tape| {
+            t.lines.push(Line { path: path.clone(), status, headers: headers.clone(), body: body.clone() })
+        })
+    }
+    fn asked() -> Vec<str> { std.sync.Mutex.with(tape, |mut t: Tape| -> Vec<str> { t.asked.clone() }) }
+    fn take(req: http.ClientRequest) -> Answer fails { http.ClientError } {
+        std.sync.Mutex.with(tape, |mut t: Tape| -> Result<Answer, http.ClientError> { play(mut t, req) })?
+    }
+    fn rest() -> Option<Vec<u8>> {
+        std.sync.Mutex.with(tape, |mut t: Tape| -> Option<Vec<u8>> { std.mem.replace(mut t.body, .None) })
+    }
+}
+
+priv fn body_text(body: http.ClientBody) -> str {
+    match body { .Bytes { data } => std.text.from_utf8_lossy(data), _ => "" }
+}
+
+priv fn play(mut t: Tape, req: http.ClientRequest) -> Result<Answer, http.ClientError> {
+    let path = klms.text.after(req.url, "http://127.0.0.1") ?? req.url.clone()
+    let cookie = req.headers.get("cookie") ?? "-"
+    t.asked.push("${req.method} $path [$cookie] ${body_text(req.body)}")
+    if t.lines.len() == 0 || !path.starts_with(t.lines[0].path) { return .Err(refused(req, "no answer prepared for $path")) }
+    let line = t.lines.remove(0) catch { std.NotFound { .. } => return .Err(refused(req, "no answer prepared")) }
+    let headers = http.ClientHeaders.new()
+    for (name, value) in line.headers { headers.append(name, value) ?? () }
+    t.body = .Some(std.bytes.of_str(line.body))
+    .Ok(Answer { status: line.status, headers })
+}
+
+priv layer Wire.Scripted: Wire needs { Script } {
+    fn send(req: http.ClientRequest) -> Answer fails { http.ClientError } { Script.take(req)? }
+    fn read() -> Option<Vec<u8>> fails { http.ClientError } { Script.rest() }
+    fn done() {}
+}
+
+priv layer Prompt.Typed(answer: str): Prompt {
+    fn is_there() -> bool { true }
+    fn identifier() -> str fails { klms.Failure } { "student" }
+    fn password() -> std.Redacted<str> fails { klms.Failure } { std.Redacted.new(answer.clone()) }
+    fn code(channel: str) -> str fails { klms.Failure } { "123456" }
+    fn tell(line: str) {}
+    fn note(line: str) {}
+}
+
+priv const SITE: str = "http://127.0.0.1:1/"
+
+/// A desk whose files live under `at`.
+priv fn desk(at: str) -> Desk fails { std.Malformed } {
+    let places = Places { config: "$at/c", state: "$at/s" }
+    let vaults = Vaults { mac: false, security: "/none", search_path: "", file: places.credentials() }
+    let site = std.url.parse(SITE)?
+    Desk { sso: std.url.parse("http://127.0.0.1:2/")?, site, timeout_ms: 1000, places, vaults }
+}
+
+priv fn refusal<T>(r: Result<T, klms.Failure>) -> Option<klms.Code> {
+    match r { .Ok(_) => .None, .Err(f) => .Some(f.code) }
+}
+
+/// A 48-byte one-time key, in hexadecimal.
+priv const LOGIN_KEY: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
+
+priv fn expect_password(result: str) needs { Script } {
+    Script.expect(":2/auth/kaist/user/login/view", 200, [("Set-Cookie", "JSESSIONID=sso1; Path=/auth")], "<p>Sign in</p>")
+    Script.expect(":2/auth/user/login/init", 200, [], "{\"result_data\":\"$LOGIN_KEY\"}")
+    Script.expect(":2/auth/user/login/auth", 200, [], "{\"result_code\":\"$result\"}")
+}
+
+priv const HANDOFF: str = "<form action='https://evil.example/x'><input name='ssotoken' value='no'></form><form method='post' action='http://127.0.0.1:1/login/ssologin.php'><input type='hidden' name='ssotoken' value='a&b'><input name='bad name' value='x'></form>"
+
+priv fn expect_link() needs { Script } {
+    Script.expect(":2/auth/user/login/link", 303, [("Location", "http://127.0.0.1:1/login/")], "")
+    Script.expect(":1/login/", 200, [("Set-Cookie", "MoodleSession=fresh; Path=/; HttpOnly")], "<p>Home</p>")
+}
+
+test "a typed password signs in, and both the login and the password are remembered when asked" {
+    provide { Script.Memory, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("klms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let at = temp.path().clone()
+        provide { Wire.Scripted, Prompt.Typed("correct horse") } {
+            expect_password("SS0001")
+            expect_link()
+            let wish = Wish { method: .Some(.Password), remember_password: true, insecure_storage: true }
+            let done = sign_in(desk(at)?, wish)?
+            assert done.data.user == "student"
+            assert done.data.password_backend == Option.Some("plaintext-file")
+            assert done.warnings.len() == 0
+            assert std.sys.Fs.read_text("$at/c/credentials.json")?.contains("correct horse")
+            assert !std.sys.Fs.read_text("$at/c/login.json")?.contains("horse")
+            let saved = load_session("$at/s/session.json", desk(at)?.site)? ?? fail klms.config("no session")
+            assert saved.header() == Option.Some("MoodleSession=fresh")
+            for line in Script.asked() { assert !line.contains("horse") }
+
+            // The next sign-in needs nobody to type it.
+            expect_password("SS0001")
+            expect_link()
+            let again = sign_in(desk(at)?, Wish {})?
+            assert again.data.method == "password"
+        }
+    }
+}
+
+test "a refused stored password is deleted and never sent again" {
+    provide { Script.Memory, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("klms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let at = temp.path().clone()
+        provide { Wire.Scripted, Prompt.Typed("old") } {
+            let who = Identity { username: "student", method: .Password, factor: .Some(.Email), vault: .Some("plaintext-file") }
+            save_identity("$at/c/login.json", who)?
+            desk(at)?.vaults.open("plaintext-file")?.store("student", "stale")?
+            expect_password("EAU001")
+            assert refusal(try sign_in(desk(at)?, Wish {})) == Option.Some(klms.Code.CredentialsRejected)
+            assert desk(at)?.vaults.open("plaintext-file")?.lookup("student")? is .None
+            let left = load_identity("$at/c/login.json")? ?? fail klms.config("no login")
+            assert left.username == "student"
+            assert left.vault == Option.None
+        }
+    }
+}
+
+test "without an OS keyring, remembering a password needs consent before anything is sent" {
+    provide { Script.Memory, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("klms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let at = temp.path().clone()
+        provide { Wire.Scripted, Prompt.Typed("correct horse") } {
+            let wish = Wish { method: .Some(.Password), remember_password: true }
+            assert refusal(try sign_in(desk(at)?, wish)) == Option.Some(klms.Code.ConfigError)
+            assert Script.asked().len() == 0
+        }
+    }
+}
+
+test "the last KAIST page's form carries the sign-in to KLMS, and only KLMS" {
+    provide { Script.Memory, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("klms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let at = temp.path().clone()
+        provide { Wire.Scripted, Prompt.Typed("correct horse") } {
+            expect_password("SS0001")
+            Script.expect(":2/auth/user/login/link", 200, [], HANDOFF)
+            Script.expect(":1/login/ssologin.php", 303, [("Location", "http://127.0.0.1:1/my/"), ("Set-Cookie", "MoodleSession=m1; Path=/")], "")
+            Script.expect(":1/my/", 200, [], "")
+            let done = sign_in(desk(at)?, Wish { method: .Some(.Password) })?
+            assert done.data.cookie_count == 1
+            let asked = Script.asked()
+            // The sign-in server's cookie stays there, and only the well-named field is sent on.
+            assert asked[4] == "Method.Post :1/login/ssologin.php [-] ssotoken=a%26b"
+        }
+    }
+}
+
+test "a last page without a form for KLMS is refused" {
+    let page = "<form action='https://evil.example/x'><input name='t' value='1'></form>"
+    let at = std.url.parse("http://127.0.0.1:2/auth/user/login/link")?
+    assert refusal(try handoff(page, at, std.url.parse(SITE)?)) == Option.Some(klms.Code.AuthProtocolChanged)
+}
+
+test "a new device is registered, named in the session, and then linked" {
+    provide { Script.Memory, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("klms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let at = temp.path().clone()
+        provide { Wire.Scripted, Prompt.Typed("correct horse") } {
+            expect_password("SS0099")
+            Script.expect(":2/auth/kaist/user/device/view", 200, [], "<button onclick=\"go('/auth/kaist/user/device/ajaxRegist')\">Yes</button><a href='/auth/kaist/user/device/login'>Go</a>")
+            Script.expect(":2/auth/kaist/user/device/ajaxRegist", 200, [], "{\"result\":true,\"device_cd\":\"dev-1\"}")
+            // KAIST may ask for the link step once more after registration.
+            Script.expect(":2/auth/kaist/user/device/login", 302, [("Location", "/auth/user/login/link")], "")
+            Script.expect(":2/auth/user/login/link", 200, [], "")
+            expect_link()
+            let done = sign_in(desk(at)?, Wish { method: .Some(.Password) })?
+            assert done.data.device_count == 1
+            let saved = load_session("$at/s/session.json", desk(at)?.site)? ?? fail klms.config("no session")
+            assert saved.devices == ["dev-1"]
+        }
+    }
+}
+
+test "a device page that changed is not acted on" {
+    provide { Script.Memory, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("klms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let at = temp.path().clone()
+        provide { Wire.Scripted, Prompt.Typed("correct horse") } {
+            expect_password("SS0099")
+            Script.expect(":2/auth/kaist/user/device/view", 200, [], "<p>Something else</p>")
+            assert refusal(try sign_in(desk(at)?, Wish { method: .Some(.Password) })) == Option.Some(klms.Code.AuthProtocolChanged)
+            assert Script.asked().all({ line => !line.contains("ajaxRegist") })
+        }
+    }
+}
+
+test "a sign-in sent to another site stops before asking it anything" {
+    provide { Script.Memory, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("klms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let at = temp.path().clone()
+        provide { Wire.Scripted, Prompt.Typed("correct horse") } {
+            Script.expect(":2/auth/kaist/user/login/view", 302, [("Location", "https://evil.example/login")], "")
+            assert refusal(try sign_in(desk(at)?, Wish { method: .Some(.Password) })) == Option.Some(klms.Code.AuthProtocolChanged)
+            assert Script.asked().len() == 1
+        }
+    }
+}

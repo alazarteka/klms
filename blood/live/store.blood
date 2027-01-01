@@ -50,7 +50,7 @@ pub fn full_origin(url: std.url.Url) -> str { "${url.scheme}://${url.host}:${por
 /// Loopback test servers may move between ports; real origins must match.
 priv fn same_place(saved: str, site: std.url.Url) -> bool {
     if saved == full_origin(site) { return true }
-    let url = std.url.parse(saved) catch { _ => return false }
+    let url = std.url.parse(saved) catch { std.Malformed { .. } => return false }
     klms.link.is_loopback(url) && url.scheme == "http" && klms.link.is_loopback(site) && site.scheme == "http"
 }
 
@@ -84,7 +84,7 @@ priv fn check_cookies(cookies: Vec<SavedCookie>) fails { klms.Failure } {
 
 pub fn load_session(path: str, site: std.url.Url) -> Option<Saved> needs { std.sys.Fs } fails { klms.Failure } {
     let .Some(text) = klms.live.disk.read_text(path, "KLMS session")? else { return .None }
-    let file: SessionFile = std.json.decode(text) catch { e => fail klms.config("invalid KLMS session $path: ${std.text.show(e)}") }
+    let file: SessionFile = std.json.decode(text) catch { e => fail klms.config("invalid KLMS session $path: ${e.format()}") }
     if file.version != VERSION { fail klms.config("unsupported KLMS session version ${file.version}; sign in again") }
     if !same_place(file.origin, site) { fail klms.config("saved KLMS session belongs to a different origin; sign in again") }
     check_cookies(file.cookies)?
@@ -140,7 +140,7 @@ pub fn check_username(name: str) fails { klms.Failure } {
 
 pub fn load_identity(path: str) -> Option<Identity> needs { std.sys.Fs } fails { klms.Failure } {
     let .Some(text) = klms.live.disk.read_text(path, "remembered login")? else { return .None }
-    let file: IdentityFile = std.json.decode(text) catch { e => fail bad_identity(path, std.text.show(e)) }
+    let file: IdentityFile = std.json.decode(text) catch { e => fail bad_identity(path, e.format()) }
     if file.version != VERSION { fail bad_identity(path, "unsupported version ${file.version}") }
     check_username(file.username) catch { f => fail bad_identity(path, f.message) }
     let method = Method.parse(file.method) ?? fail bad_identity(path, "unknown method")

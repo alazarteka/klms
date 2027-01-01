@@ -1,5 +1,5 @@
 Workspace {
-    members: ["seed", "klms", "live", "shell", "agenda", "app", "bin/loopback"]
+    members: ["seed", "klms", "live", "shell", "agenda", "app", "bin/loopback", "bin/klms"]
     toolchain: "0.0.30"
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

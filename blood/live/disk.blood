@@ -65,10 +65,17 @@ pub fn write(path: str, bytes: [u8], what: str) needs { std.sys.Fs } fails { klm
         std.sys.Fs.rename(temp, path)?
     } catch {
         e => {
-            let _ = try remove(temp, what)
+            let _ = drop_unfinished(temp)
             fail klms.config("cannot write $what file: ${show(e)}")
         },
     }
+}
+
+/// Removes an unfinished file of this program's own, if it can. One that stays is swept up by a later run, and
+/// the failure that left it there is the one worth reporting.
+pub fn drop_unfinished(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return false }
+    true
 }
 
 /// Whether `name` is a leftover of an interrupted [[write]] to `file`.

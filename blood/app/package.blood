@@ -1,5 +1,6 @@
 /// The klms command line: which commands there are, and how each answer is worded. This package is
-/// the distribution: an extension joins by adding its arguments to `Verb` and a line to `run`.
+/// the distribution: an extension joins with a variant of `Verb`, a function in
+/// `extensions.blood` that says what it may use, and a line in `answer`.
 Package {
     name: "klms.app"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
