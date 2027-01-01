@@ -97,7 +97,7 @@ pub fn Vaults.by_hand(v: Vaults, name: str) -> Option<str> needs { std.sys.Fs } 
 
 // ---- helper programs ----
 
-priv struct Finished {
+pub struct Finished {
     code: i32
     out: str
     err: str
@@ -123,7 +123,10 @@ priv fn run(program: str, args: [str], input: Option<str>) -> Finished needs { s
     }
 }
 
-priv fn Finished.secret(f: Finished) -> str {
+/// The helper's answer as a password. Bytes that are not text were replaced on the way in; sending
+/// that to KAIST would only count as a wrong password.
+pub fn Finished.secret(f: Finished) -> str fails { klms.Failure } {
+    if f.out.contains("\u{fffd}") { fail klms.config("the stored password is not valid UTF-8") }
     let end = f.out.len()
     while end > 0 && (f.out.byte(end - 1) == '\n' || f.out.byte(end - 1) == '\r') { end -= 1 }
     f.out[0..end].clone()
@@ -196,14 +199,14 @@ pub fn Vault.lookup(v: Vault, account: str) -> Option<std.Redacted<str>> needs {
         .Keychain { program } => {
             let done = run(program, ["find-generic-password", "-s", SERVICE, "-a", account.clone(), "-w"], .None)?
             match done.code {
-                0 => .Some(std.Redacted.new(done.secret())),
+                0 => .Some(std.Redacted.new(done.secret()?)),
                 44 => .None,
                 _ => fail done.failure("macOS keychain lookup"),
             }
         },
         .Keyring { program } => {
             let done = run(program, ["lookup", "service", SERVICE, "account", account.clone()], .None)?
-            if done.code == 0 && done.out != "" { return .Some(std.Redacted.new(done.secret())) }
+            if done.code == 0 && done.out != "" { return .Some(std.Redacted.new(done.secret()?)) }
             if (done.code == 0 || done.code == 1) && done.err == "" { return .None }
             fail done.failure("Secret Service lookup")
         },

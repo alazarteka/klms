@@ -81,8 +81,8 @@ priv fn ask_tunnel(fd: std.os.Fd, proxy: Proxy, req: http.ClientRequest, target:
 /// host's name.
 priv fn open_through(proxy: Proxy, url: std.url.Url, req: http.ClientRequest, config: http.StreamConfig) -> http.HttpStream from {}
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.HostLookup, http.Tls } fails { http.ClientError } {
-    let budget = std.num.min(req.timeout.connect_ms, req.timeout.total_ms)
-    let deadline = std.sys.Clock.now() + budget * 1_000_000
+    let started = std.sys.Clock.now()
+    let deadline = started + std.num.min(req.timeout.connect_ms, req.timeout.total_ms) * 1_000_000
     let fd = connect_proxy(proxy, req, deadline)?
     let asked: Result<u64, http.ClientError> = try {
         ask_tunnel(fd, proxy, req, "${url.host}:${url.port ?? 443}", deadline)?
@@ -97,7 +97,13 @@ priv fn open_through(proxy: Proxy, url: std.url.Url, req: http.ClientRequest, co
     }
     let config_tls = http.TlsConnectConfig { server_name: url.host.clone(), alpn_h2: false, timeout_ms: ms }
     match http.Tls.connect(move fd, config_tls) {
-        .Ok(http.TlsOpened { stream, alpn: _ }) => http.HttpStream.open_tls(move stream, req, config)?,
+        .Ok(http.TlsOpened { stream, alpn: _ }) => {
+            // What the tunnel took comes off the request's own time.
+            let spent = (std.sys.Clock.now() - started) / 1_000_000
+            let rest = req.clone()
+            rest.timeout.total_ms = if spent < req.timeout.total_ms { req.timeout.total_ms - spent } else { 1 }
+            http.HttpStream.open_tls(move stream, rest, config)?
+        },
         .Err(http.TlsConnectError { fd: back, error }) => {
             std.sys.Net.close_quiet(move back)
             fail error

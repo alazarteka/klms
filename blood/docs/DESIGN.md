@@ -105,11 +105,11 @@ through the open pipe, so the proxy learns the host's name but cannot read the t
 lists hosts to reach directly. Company and campus networks use this, and so do the sandboxes cloud
 agents run in.
 
-The Rust klms gets this from its HTTP library. Blood's has no proxy support, so `live/proxy.blood` and `live/dial.blood` do
-it, in about 150 lines. It reads `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` in either case, with an
-optional login. Only `http://` proxies are supported. A setting it cannot use is an error, never
-silently skipped. If nobody needs it, delete `live/proxy.blood` and the proxy half of
-`live/dial.blood`.
+The Rust klms gets this from its HTTP library. Blood's has no proxy support, so `live/proxy.blood` and
+`live/dial.blood` do it, in about 150 lines. They read `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` in
+either case, with an optional login. Only `http://` proxies are supported. A setting that cannot be
+used is an error, never silently skipped. If nobody needs it, delete `live/proxy.blood` and the proxy
+half of `live/dial.blood`.
 
 ## Before it can replace the Rust klms
 
@@ -123,6 +123,9 @@ for h in klms.kaist.ac.kr sso.kaist.ac.kr; do for v in tls1_2 tls1_3; do openssl
 
 **The TLS build has only been type-checked.** `bin/klms` needs a prebuilt AWS-LC archive from
 `anoma.ly`, which the machine this was written on could not reach.
+
+**Passwords are not wiped from memory.** The Rust klms overwrites them after use; Blood's strings offer
+no way to.
 
 **Blood calls its TLS packages "early pre-alpha and unaudited".** They would carry a KAIST password.
 

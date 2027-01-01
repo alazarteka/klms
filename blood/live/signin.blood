@@ -193,11 +193,16 @@ priv fn saved_where(v: Vault) -> str {
     }
 }
 
+/// Whether KLMS really opened a session. Asked before anything is remembered, so a sign-in that came
+/// to nothing leaves the remembered login and its password as they were.
+priv fn check_session(desk: Desk, talk: Talk) fails { klms.Failure } {
+    if talk.jar.of_site(desk.site).len() == 0 { fail klms.protocol("KAIST SSO did not establish a KLMS session") }
+}
+
 /// Writes the session of a finished conversation.
 priv fn settle(desk: Desk, talk: Talk, before: Vec<str>, who: Identity, move warnings: Vec<str>) -> klms.Done<SignedIn>
     needs { std.sys.Fs, std.sys.Clock } fails { klms.Failure } {
     let cookies = talk.jar.of_site(desk.site)
-    if cookies.len() == 0 { fail with_warnings(klms.protocol("KAIST SSO did not establish a KLMS session"), warnings) }
     let devices = before.clone()
     devices.append_cloned(talk.jar.known_devices())
     devices = sorted_once(devices)
@@ -252,6 +257,7 @@ pub fn sign_in(desk: Desk, wish: Wish) -> klms.Done<SignedIn>
     let who = Identity { username: user.clone(), method: p.method, factor: p.factor, vault: .None }
     if !by_password {
         talk.finish(talk.easy(user, before)?)?
+        check_session(desk, talk)?
         let (saved, _) = remember(desk, p.remembered, who, .None, mut warnings)
         return settle(desk, talk, before, saved, move warnings)?
     }
@@ -272,6 +278,7 @@ pub fn sign_in(desk: Desk, wish: Wish) -> klms.Done<SignedIn>
     } else {
         talk.finish(next)?
     }
+    if !waiting { check_session(desk, talk)? }
     // KAIST accepted the password, even if it still wants a code, so it is safe to remember now.
     let keep: Option<(Vault, std.Redacted<str>)> = match vault { .Some(v) => .Some((v.clone(), password.clone())), .None => .None }
     let (saved, stored) = remember(desk, p.remembered, who, keep, mut warnings)
@@ -322,7 +329,10 @@ priv fn resume(desk: Desk, code: str) -> klms.Done<SignedIn>
     // the same one can be tried again.
     let talk = pick_up(desk, held) catch { f => fail used_up(path, f, mut warnings) }
     let answer = talk.try_code(code) catch { f => if f.code is .NetworkError { fail f } else { fail used_up(path, f, mut warnings) } }
-    talk.finish_code(answer) catch { f => fail used_up(path, f, mut warnings) }
+    try {
+        talk.finish_code(answer)?
+        check_session(desk, talk)?
+    } catch { f => fail used_up(path, f, mut warnings) }
     let _ = klms.live.disk.forget(path, "pending login", mut warnings)
     let old: Option<Identity> = match try load_identity(desk.places.identity()) { .Ok(found) => found.clone(), .Err(_) => .None }
     let who = Identity { username: held.username.clone(), method: .Password, factor: Factor.parse(held.second_factor), vault: .None }

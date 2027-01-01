@@ -11,6 +11,7 @@ test "a proxy applies to https addresses that are neither loopback nor listed" {
     assert pick("http://proxy:3128", "", klms_at)? == Option.Some(Proxy { host: "proxy", port: 3128, login: .None })
     assert pick("proxy:8080", "", klms_at)? == Option.Some(Proxy { host: "proxy", port: 8080, login: .None })
     assert pick("http://me:p%40w@proxy:1/", "", klms_at)? == Option.Some(Proxy { host: "proxy", port: 1, login: .Some("me:p@w") })
+    assert pick("http://me@proxy:1/", "", klms_at)? == Option.Some(Proxy { host: "proxy", port: 1, login: .Some("me:") })
     for off in ["*", "kaist.ac.kr", ".kaist.ac.kr", "other, klms.kaist.ac.kr"] { assert pick("http://proxy:1", off, klms_at)? == Option.None }
     assert pick("http://proxy:1", "aist.ac.kr", klms_at)? is .Some(_)
     assert pick("http://proxy:1", "", "http://127.0.0.1:80/")? == Option.None

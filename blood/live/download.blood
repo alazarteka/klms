@@ -31,6 +31,15 @@ priv fn is_temp(name: str) -> bool {
     klms.text.all_digits(pid) && klms.text.all_digits(nonce)
 }
 
+/// Whether this person's klms wrote `path`. Its unfinished files are readable only by their owner, so
+/// one that is that private and still opens is theirs, even in a folder others share.
+priv fn is_mine(path: str, st: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    if st.mode & 0o777 != 0o600 { return false }
+    let file = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
+    std.sys.Fs.close_quiet(move file)
+    true
+}
+
 /// Removes what a killed download left behind long ago.
 priv fn sweep_stale(dir: str) needs { std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.wall().ns
@@ -39,7 +48,8 @@ priv fn sweep_stale(dir: str) needs { std.sys.Fs, std.sys.Clock } {
         if !is_temp(entry.name) { continue }
         let path = "$dir/${entry.name}"
         let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
-        if st.kind is .File && (now - st.modified.ns) / 1_000_000_000 > STALE_SECONDS { let _ = klms.live.disk.drop_unfinished(path) }
+        let old = (now - st.modified.ns) / 1_000_000_000 > STALE_SECONDS
+        if st.kind is .File && old && is_mine(path, st) { let _ = klms.live.disk.drop_unfinished(path) }
     }
 }
 

@@ -230,3 +230,30 @@ test "a sign-in sent to another site stops before asking it anything" {
         }
     }
 }
+
+test "a sign-in KLMS opens no session for changes nothing that was remembered" {
+    provide { Script.Memory, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("klms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let at = temp.path().clone()
+        provide { Wire.Scripted, Prompt.Typed("correct horse") } {
+            let who = Identity { username: "before", method: .Password, factor: .Some(.Sms), vault: .Some("plaintext-file") }
+            save_identity("$at/c/login.json", who)?
+            desk(at)?.vaults.open("plaintext-file")?.store("before", "kept")?
+            expect_password("SS0001")
+            Script.expect(":2/auth/user/login/link", 303, [("Location", "http://127.0.0.1:1/login/")], "")
+            Script.expect(":1/login/", 200, [], "")
+            let wish = Wish { user: .Some("after"), remember_password: true, insecure_storage: true }
+            assert refusal(try sign_in(desk(at)?, wish)) == Option.Some(klms.Code.AuthProtocolChanged)
+            assert load_identity("$at/c/login.json")? == Option.Some(who)
+            assert desk(at)?.vaults.open("plaintext-file")?.lookup("before")? is .Some(_)
+            assert desk(at)?.vaults.open("plaintext-file")?.lookup("after")? is .None
+        }
+    }
+}
+
+test "a stored password that is not text is refused, not sent" {
+    let bad = Finished { code: 0, out: std.text.from_utf8_lossy([0x61, 0xff, 0x0a]), err: "" }
+    assert refusal(try bad.secret()) == Option.Some(klms.Code.ConfigError)
+    assert Finished { code: 0, out: "한 글\r\n", err: "" }.secret()? == "한 글"
+}
