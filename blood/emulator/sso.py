@@ -10,14 +10,15 @@ Every account takes the password "correct horse"; any other password or id is EA
   stale        password update required (SS0004)
   nocode       code cannot be delivered (email EMS_FAIL, SMS ES0003)
   unknown      result code XX0001
+  form         like direct, but the link step answers with a form to send to KLMS
   foreign      the link step redirects to another origin
   easy         Easy Login, approved after one pending poll
   easy-cancel  Easy Login, cancelled in the app (ESY023)
   (every other account is not registered for Easy Login: ESY008)
 
 The link step, and device registration, end in a redirect to /login/ssologin.php,
-which sets MoodleSession. An HTML handoff form or a second link POST would never be
-used: the client stops as soon as a response is on the KLMS origin, and on loopback
+which sets MoodleSession. The form is used only when the two services have separate
+origins: the client stops as soon as a response is on the KLMS origin, and on loopback
 every response is.
 
 GET /__sso/omit-key makes login/init leave out its key from then on (the request
@@ -38,6 +39,7 @@ LINK_URL = "/user/login/link"
 PASSWORD_RESULT = {
     "student": "SS0098",
     "direct": "SS0001",
+    "form": "SS0001",
     "device": "SS0099",
     "locked": "EAU005",
     "stale": "SS0004",
@@ -345,18 +347,22 @@ def link(flow, request, state):
     flow.stage = "linked"
     if flow.user == "foreign":
         return wire.redirect("http://foreign.invalid/login/ssologin.php?ticket=stolen")
+    if flow.user == "form" and state.origin != state.sso_origin:
+        ticket = serial(state, "ticket")
+        store(state).tickets[ticket] = flow.user
+        return page(f'<form method="post" action="{state.origin}/login/ssologin.php"><input type="hidden" name="ticket" value="{ticket}"></form>')
     return to_klms(flow, state)
 
 
 def to_klms(flow, state):
     ticket = serial(state, "ticket")
     store(state).tickets[ticket] = flow.user
-    return wire.redirect(f"/login/ssologin.php?ticket={ticket}")
+    return wire.redirect(f"{state.origin}/login/ssologin.php?ticket={ticket}")
 
 
 def handoff(request, state):
     """Where the link step lands: the only response that sets MoodleSession."""
-    user = store(state).tickets.pop(request.arg("ticket"), None)
+    user = store(state).tickets.pop(request.arg("ticket") or dict(request.form()).get("ticket"), None)
     require(user is not None, "bad or reused ticket")
     value = serial(state, "moodle")
     state.sessions[value] = {"sesskey": serial(state, "sesskey"), "user": user}
@@ -393,11 +399,11 @@ def route(request, state):
         return wire.as_json(True)
     if at == ("GET", "/auth/kaist/user/login/view"):
         return login_view(request, state)
-    if at != ("GET", "/login/ssologin.php") and at not in STEPS:
+    if request.path != "/login/ssologin.php" and at not in STEPS:
         return None
-    require((request.headers.get("referer") or "").startswith(state.origin + "/auth/"), "referer")
+    require((request.headers.get("referer") or "").startswith(state.sso_origin + "/auth/"), "referer")
     if request.method == "POST":
-        require(request.headers.get("origin") == state.origin, "origin")
+        require(request.headers.get("origin") == state.sso_origin, "origin")
     if at not in STEPS:
         return handoff(request, state)
     step, ajax = STEPS[at]

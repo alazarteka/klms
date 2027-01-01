@@ -55,6 +55,7 @@ class State:
     def __init__(self):
         self.lock = threading.Lock()
         self.origin = ""  # http://127.0.0.1:PORT
+        self.sso_origin = ""  # the same, unless each service has its own address
         self.sessions = {}  # MoodleSession value -> {"sesskey": str, "user": str}
         self.log = []  # one dict per request, in arrival order
 
@@ -124,5 +125,5 @@ def serve(port, handlers, state):
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.daemon_threads = True
-    state.origin = f"http://127.0.0.1:{server.server_port}"
+    state.origin = state.sso_origin = f"http://127.0.0.1:{server.server_port}"
     return server

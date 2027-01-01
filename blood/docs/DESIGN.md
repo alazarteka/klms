@@ -9,7 +9,7 @@ owes nothing to the Rust klms, not its `library.db`, its version number or its e
 | | |
 |---|---|
 | Works, run against an emulated KLMS | sign-in (password, email or SMS code, Easy Login, new device), session status and extension, dashboard, courses, assignments, quizzes, calendar, boards, notices, files and downloads, grades, attendance, today, upcoming, doctor, raw preview |
-| Untested | real KAIST, and the build that speaks TLS (see "Before it can replace the Rust klms") |
+| Untested | real KAIST, and macOS (see "Before it can replace the Rust klms") |
 | Left out on purpose, each a later extension | the SQLite library, videos, self-update, a graphical UI |
 
 ## Packages
@@ -113,29 +113,38 @@ half of `live/dial.blood`.
 
 ## Before it can replace the Rust klms
 
-**Blood 0.0.30 speaks TLS 1.3 only.** If either KAIST server offers only TLS 1.2, this program cannot
-connect to it. The fix would be another layer for the `http.Tls` service, over a TLS library that also
-speaks 1.2; nothing else would change. This shows what each server offers:
+**It has to sign in to the real KAIST once.** So far it has met only the emulator, and it has never run
+on macOS, where passwords go through the system keychain.
 
-```bash
-for h in klms.kaist.ac.kr sso.kaist.ac.kr; do for v in tls1_2 tls1_3; do openssl s_client -connect $h:443 -servername $h -$v </dev/null 2>/dev/null | grep -q 'Cipher is [A-Z]' && echo "$h $v yes" || echo "$h $v no"; done; done
-```
+**Blood 0.0.30 speaks TLS 1.3 only.** On 1 January 2027 both KAIST servers accepted TLS 1.3. If one ever
+stops, klms cannot connect; the fix would be another layer for the `http.Tls` service, over a TLS library
+that also speaks 1.2, and nothing else would change.
 
-**The TLS build has only been type-checked.** `bin/klms` needs a prebuilt AWS-LC archive from
-`anoma.ly`, which the machine this was written on could not reach.
+**Part of the TLS path is new and unaudited.** Blood has two TLS implementations. klms uses the one over
+AWS-LC, Amazon's C library, which does the encryption and decides whether a certificate is good; Blood's
+authors recommend it "for real apps". It does not use `tls.Unaudited`, the one written in Blood. What is
+still new: Blood's wrapper around AWS-LC (about 4,100 lines), the code that loads the trusted
+certificates, its HTTP client, and the SEED cipher in `seed/` that KAIST's sign-in form needs inside the
+encrypted connection. Blood's own ownership checker also has known gaps. `make tls-check` tests what
+matters most here: nothing is sent to a server that cannot prove it is KAIST.
 
 **Passwords are not wiped from memory.** The Rust klms overwrites them after use; Blood's strings offer
-no way to.
+no way to. They go when the program exits, normally within seconds.
 
-**Blood calls its TLS packages "early pre-alpha and unaudited".** They would carry a KAIST password.
+Easy Login avoids most of this: no password goes through klms at all.
 
 ## How it is tested
 
-- `make check`: type check, lint, 85 tests, and the proxy handshake against a stand-in proxy.
+- `make check`: type check, lint, 87 tests, and the proxy handshake against a stand-in proxy.
 - `make compare REFERENCE=../target/debug/klms` runs 213 cases with two programs against an emulated
   KLMS and KAIST sign-in (`emulator/`), and compares output, exit status, every request sent, and every
   file written with its permissions. Any earlier build of this program serves as the reference too, so
   the cases outlive the Rust version.
+
+- `make tls-check` (Linux) runs the real program with its TLS in a network that leads nowhere else, where
+  the two KAIST names are stand-ins. Four kinds of sign-in, listing and a download work, directly and
+  through a proxy. The sign-in server's cookie never reaches KLMS, nor the reverse. Certificates from an
+  unknown authority, for another host, or expired are refused before anything is sent.
 
 The emulator was written from the Rust source and its synthetic fixtures. It shows that the two
 programs agree, not that either still matches today's KLMS.
