@@ -257,3 +257,12 @@ test "a stored password that is not text is refused, not sent" {
     assert refusal(try bad.secret()) == Option.Some(klms.Code.ConfigError)
     assert Finished { code: 0, out: "한 글\r\n", err: "" }.secret()? == "한 글"
 }
+
+test "a refused step is named, without its ticket" {
+    let hops = TalkHops { jar: Jar.new(), klms: std.url.parse("https://klms.kaist.ac.kr/")?, sso: std.url.parse("https://sso.kaist.ac.kr/")?, page: .None, ajax: false }
+    let refused = Answer { status: 403, headers: http.ClientHeaders.new() }
+    let said = ""
+    let at = std.url.parse("https://klms.kaist.ac.kr/login/ssologin.php?ticket=secret")?
+    hops.inspect(at, refused) catch { f => said = f.message }
+    assert said == "KAIST SSO returned HTTP 403 at klms.kaist.ac.kr/login/ssologin.php"
+}

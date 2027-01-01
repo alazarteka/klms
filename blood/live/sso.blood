@@ -66,7 +66,8 @@ impl Hops for TalkHops {
     fn inspect(mut p: Self, url: std.url.Url, answer: Answer) fails { klms.Failure } {
         for value in answer.headers.get_all("set-cookie") { p.jar.take(url, value)? }
         if answer.status < 200 || answer.status >= 400 {
-            fail klms.Failure.new(.NetworkError, "KAIST SSO returned HTTP ${answer.status}")
+            // Which step refused, without the query: it can carry a ticket.
+            fail klms.Failure.new(.NetworkError, "KAIST SSO returned HTTP ${answer.status} at ${url.host}${url.path}")
         }
     }
 }

@@ -168,7 +168,9 @@ def run_step(binary, step, base_url, root):
 
 def run_typed(command, lines, env, root):
     """Answers each question with the next line. What the terminal shows joins stderr, because a
-    program may ask on either, and is compared as a set of phrases: the two arrive in any order."""
+    program may ask on either, and is compared as a set of phrases: the two arrive in any order.
+    The echo of a typed KAIST ID is left out, as the terminal may close before it is read. Any other
+    echo stays: a password must never show."""
     master, slave = os.openpty()
     child = subprocess.Popen(
         command, env=env, cwd=root, stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -176,6 +178,7 @@ def run_typed(command, lines, env, root):
     )
     os.close(slave)
     out, screen, waiting = b"", b"", list(lines)
+    echoed = set()
     deadline = time.time() + STEP_TIMEOUT
     sources = {child.stdout.fileno(), child.stderr.fileno(), master}
     try:
@@ -198,13 +201,16 @@ def run_typed(command, lines, env, root):
                     if data.endswith(b": ") and waiting:
                         # A hidden question drops whatever was typed before echo went off.
                         time.sleep(0.2)
+                        if data.rstrip().endswith(b"KAIST ID or email:"):
+                            echoed.add(waiting[0])
                         os.write(master, waiting.pop(0).encode() + b"\n")
         code = child.wait()
     finally:
         os.close(master)
         child.stdout.close()
         child.stderr.close()
-    phrases = sorted(filter(None, re.split(r"(?<=: )|\r?\n", screen.decode(errors="replace"))))
+    phrases = re.split(r"(?<=: )|\r?\n", screen.decode(errors="replace"))
+    phrases = sorted(p for p in phrases if p and p not in echoed)
     return code, out.decode(errors="replace"), "\n".join(phrases)
 
 

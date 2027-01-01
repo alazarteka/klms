@@ -135,7 +135,7 @@ Easy Login avoids most of this: no password goes through klms at all.
 
 ## How it is tested
 
-- `make check`: type check, lint, 87 tests, and the proxy handshake against a stand-in proxy.
+- `make check`: type check, lint, 88 tests, and the proxy handshake against a stand-in proxy.
 - `make compare REFERENCE=../target/debug/klms` runs 213 cases with two programs against an emulated
   KLMS and KAIST sign-in (`emulator/`), and compares output, exit status, every request sent, and every
   file written with its permissions. Any earlier build of this program serves as the reference too, so
@@ -149,7 +149,7 @@ Easy Login avoids most of this: no password goes through klms at all.
 The emulator was written from the Rust source and its synthetic fixtures. It shows that the two
 programs agree, not that either still matches today's KLMS.
 
-Measured against the Rust klms: 200 of 213 cases are identical. The other 13:
+Measured against the Rust klms: 199 of 213 cases are identical. The other 14:
 
 | Cases | Difference |
 |---|---|
@@ -157,6 +157,7 @@ Measured against the Rust klms: 200 of 213 cases are identical. The other 13:
 | 3 | wording of refused arguments |
 | 3 | wording for a damaged file or an invalid base URL |
 | 2 | wording when a server closes the connection early |
+| 1 | a refused sign-in step is named, so that a failure at KAIST can be placed |
 | 1 | the version number |
 | 1 | a JSON preview keeps KLMS's key order instead of sorting it |
 
